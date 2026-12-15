@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.db
+*.db-wal
+*.db-shm
+*.pb
+*.pbtxt
+*.log
+sidecars/sync/sidecar.json
+.DS_Store
+Thumbs.db

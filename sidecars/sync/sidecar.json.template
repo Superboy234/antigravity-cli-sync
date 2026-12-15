@@ -1,0 +1,16 @@
+{
+  "display_name": "CLI Conversation Sync",
+  "description": "Watches ~/.gemini/antigravity-cli/conversations and incrementally clone-syncs completed CLI conversations into Antigravity App with instant hot reload.",
+  "command": "__PYTHON_EXE__",
+  "args": [
+    "-u",
+    "__SYNC_SCRIPT__",
+    "--watch",
+    "--interval",
+    "3",
+    "--copy-brain",
+    "--auto-title",
+    "--hot-reload"
+  ],
+  "restart_policy": "on-failure"
+}

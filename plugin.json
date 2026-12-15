@@ -1,0 +1,5 @@
+{
+  "name": "cli-conversation-sync",
+  "version": "1.0.0",
+  "description": "Automatically clone-syncs agy CLI conversations into Antigravity App with live sidebar and FTS hot reload."
+}
