@@ -9,7 +9,9 @@ import json
 import struct
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+MIN_TIMESTAMP_EPOCH = 946_684_800  # 2000-01-01T00:00:00Z
 
 
 def read_varint(buf: bytes, pos: int) -> Tuple[int, int]:
@@ -126,6 +128,129 @@ def rewrite_length_delimited_fields(
             if field_num not in seen:
                 updated.append((field_num, 2, new_val))
     return encode_wire_fields(updated)
+
+
+def parse_protobuf_timestamp(raw: bytes) -> Optional[Tuple[int, int]]:
+    """Parse a google.protobuf.Timestamp message into (seconds, nanos), or None."""
+    if not raw:
+        return None
+    try:
+        sub = parse_wire_fields(raw)
+    except ValueError:
+        return None
+    if not sub or any(wt != 0 or fn not in (1, 2) for fn, wt, _ in sub):
+        return None
+    secs: Optional[int] = None
+    nanos = 0
+    for fn, _, val in sub:
+        if fn == 1:
+            secs = int(val)
+        elif fn == 2:
+            nanos = int(val)
+    if secs is None or secs <= 0 or secs >= (1 << 63):
+        return None
+    if nanos < 0 or nanos >= 1_000_000_000:
+        return None
+    return secs, nanos
+
+
+def shift_protobuf_timestamp(
+    raw: bytes,
+    shift_seconds: int,
+    *,
+    min_epoch: int = MIN_TIMESTAMP_EPOCH,
+) -> Tuple[bytes, Optional[int]]:
+    """Shift a google.protobuf.Timestamp backwards by `shift_seconds` while preserving nanos.
+
+    When `shift_seconds == 0`, returns `(raw, orig_seconds)` without modifying bytes.
+    """
+    parsed = parse_protobuf_timestamp(raw)
+    if parsed is None:
+        return raw, None
+    orig_sec, _ = parsed
+    if shift_seconds <= 0 or orig_sec <= min_epoch:
+        return raw, orig_sec
+    new_sec = max(min_epoch, orig_sec - shift_seconds)
+    if new_sec == orig_sec:
+        return raw, orig_sec
+    sub = parse_wire_fields(raw)
+    updated: List[Tuple[int, int, Any]] = []
+    for fn, wt, val in sub:
+        if fn == 1 and wt == 0:
+            updated.append((1, 0, new_sec))
+        else:
+            updated.append((fn, wt, val))
+    return encode_wire_fields(updated), new_sec
+
+
+def shift_nested_timestamp_fields(
+    buf: bytes,
+    target_fields: Set[int],
+    shift_seconds: int,
+    *,
+    min_epoch: int = MIN_TIMESTAMP_EPOCH,
+) -> Tuple[bytes, int]:
+    """Shift specified top-level Timestamp submessage fields losslessly.
+
+    Returns `(possibly_updated_bytes, max_effective_seconds)`.
+    """
+    if not buf:
+        return buf, 0
+    try:
+        fields = parse_wire_fields(buf)
+    except ValueError:
+        return buf, 0
+    max_sec = 0
+    changed = False
+    updated: List[Tuple[int, int, Any]] = []
+    for fn, wt, val in fields:
+        if wt == 2 and fn in target_fields:
+            new_val, eff_sec = shift_protobuf_timestamp(val, shift_seconds, min_epoch=min_epoch)
+            if eff_sec is not None and eff_sec > max_sec:
+                max_sec = eff_sec
+            if new_val != val:
+                changed = True
+            updated.append((fn, wt, new_val))
+        else:
+            updated.append((fn, wt, val))
+    if not changed:
+        return buf, max_sec
+    return encode_wire_fields(updated), max_sec
+
+
+def shift_step_payload_timestamps(
+    buf: bytes,
+    target_fields: Set[int],
+    shift_seconds: int,
+    *,
+    metadata_field: int = 5,
+    min_epoch: int = MIN_TIMESTAMP_EPOCH,
+) -> Tuple[bytes, int]:
+    """Shift Timestamp fields inside an embedded step metadata submessage (default field 5)."""
+    if not buf:
+        return buf, 0
+    try:
+        fields = parse_wire_fields(buf)
+    except ValueError:
+        return buf, 0
+    max_sec = 0
+    changed = False
+    updated: List[Tuple[int, int, Any]] = []
+    for fn, wt, val in fields:
+        if wt == 2 and fn == metadata_field:
+            new_sub, sub_max = shift_nested_timestamp_fields(
+                val, target_fields, shift_seconds, min_epoch=min_epoch
+            )
+            if sub_max > max_sec:
+                max_sec = sub_max
+            if new_sub != val:
+                changed = True
+            updated.append((fn, wt, new_sub))
+        else:
+            updated.append((fn, wt, val))
+    if not changed:
+        return buf, max_sec
+    return encode_wire_fields(updated), max_sec
 
 
 def _try_decode_timestamp(raw: bytes) -> Optional[str]:

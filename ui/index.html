@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="sidecar-csrf" content="__SIDECAR_CSRF_TOKEN__">
+  <title>CLI Sync Settings</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="topbar-main">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="4 17 10 11 4 5"></polyline>
+              <line x1="12" y1="19" x2="20" y2="19"></line>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <h1 id="app-title" data-i18n="appTitle">CLI 對話同步設定</h1>
+            <div class="status-row">
+              <span id="sidecar-badge" class="badge badge-muted">
+                <span class="dot" aria-hidden="true"></span>
+                <span id="sidecar-badge-text">...</span>
+              </span>
+              <span id="ls-badge" class="badge badge-subtle hidden">Live Hot-Reload</span>
+              <span id="mode-badge" class="badge badge-subtle">Sidecar</span>
+            </div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-lang" type="button" class="btn btn-ghost btn-sm" title="Switch language">EN</button>
+          <button id="btn-refresh" type="button" class="btn btn-ghost btn-sm" data-i18n="refresh">重新整理</button>
+          <button id="btn-sync-now" type="button" class="btn btn-primary btn-sm" data-i18n="syncNow">立即同步</button>
+        </div>
+      </div>
+
+      <div id="config-alert" class="alert alert-danger hidden" role="alert"></div>
+
+      <div class="stats-grid" aria-label="Sync statistics">
+        <div class="stat-card">
+          <div class="stat-value" id="stat-total">-</div>
+          <div class="stat-label" data-i18n="statSynced">已同步總數</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-value" id="stat-visible">-</div>
+          <div class="stat-label" data-i18n="statVisible">側邊欄顯示中</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-value" id="stat-archived">-</div>
+          <div class="stat-label" data-i18n="statArchived">已封存隱藏</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-value" id="stat-cli">-</div>
+          <div class="stat-label" data-i18n="statCliSources">本機 CLI 來源</div>
+        </div>
+      </div>
+
+      <nav class="tabs" role="tablist" aria-label="Settings sections">
+        <button type="button" role="tab" class="tab active" data-tab="general" aria-selected="true" data-i18n="tabGeneral">一般與可讀性</button>
+        <button type="button" role="tab" class="tab" data-tab="filters" aria-selected="false" data-i18n="tabFilters">篩選條件</button>
+        <button type="button" role="tab" class="tab" data-tab="actions" aria-selected="false" data-i18n="tabActions">批次操作</button>
+        <button type="button" role="tab" class="tab" data-tab="history" aria-selected="false">
+          <span data-i18n="tabHistory">已同步清單</span>
+          <span id="tab-history-count" class="tab-pill">0</span>
+        </button>
+      </nav>
+    </header>
+
+    <main class="content">
+      <!-- Tab 1: General & Readability -->
+      <section id="panel-general" class="panel active" role="tabpanel">
+        <div class="card card-master">
+          <div class="row-between">
+            <div class="field-meta">
+              <div class="field-title" data-i18n="masterEnableTitle">啟用自動背景同步</div>
+              <div class="field-desc" data-i18n="masterEnableDesc">關閉後 Sidecar 仍會保持待命，但不再自動導入新的 CLI 對話；已同步對話不受影響。</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="cfg-enabled">
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 data-i18n="secReadability">側邊欄可讀性與整理</h2>
+            <p class="card-sub" data-i18n="secReadabilityDesc">避免 CLI 紀錄淹沒原生 App 對話，調整即由背景 Sidecar 熱套用。</p>
+          </div>
+
+          <div class="setting-list">
+            <div class="setting-row">
+              <div class="field-meta">
+                <label class="field-title" for="cfg-auto_mark_read" data-i18n="autoMarkReadTitle">導入時自動標為已讀</label>
+                <div class="field-desc" data-i18n="autoMarkReadDesc">新導入或更新的 CLI 對話不顯示未讀藍點提示。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="cfg-auto_mark_read">
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+
+            <div class="setting-row setting-sub">
+              <div class="field-meta">
+                <label class="field-title" for="cfg-inbox_auto_resolve" data-i18n="inboxResolveTitle">Inbox 模式自動歸入已解決（Resolved）</label>
+                <div class="field-desc" data-i18n="inboxResolveDesc">同時寫入 resolved 時間戳，讓 CLI 對話自動摺疊在 Inbox 底部。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="cfg-inbox_auto_resolve">
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="field-meta">
+                <label class="field-title" for="cfg-sort_to_bottom" data-i18n="sortBottomTitle">排序時置底於原生 App 對話下方</label>
+                <div class="field-desc" data-i18n="sortBottomDesc">將導入副本的時間戳統一平移至較早年份，完整保留 CLI 對話間的相對新舊順序。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="cfg-sort_to_bottom">
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+
+            <div id="row-sort-years" class="setting-row setting-sub setting-row-wrap">
+              <div class="field-meta">
+                <label class="field-title" for="cfg-sort_to_bottom_years" data-i18n="sortYearsTitle">置底時間位移（年）</label>
+                <div class="field-desc" data-i18n="sortYearsDesc">範圍 1–25 年（預設 10 年）。搭配 App「Last Activity 7/14/21d」篩選亦可快速隱藏沉底 CLI 對話。</div>
+              </div>
+              <div class="inline-control">
+                <input type="range" id="cfg-sort_to_bottom_years_range" min="1" max="25" step="1" class="range-input" aria-label="Years offset slider">
+                <input type="number" id="cfg-sort_to_bottom_years" min="1" max="25" step="1" class="input input-num">
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="field-meta">
+                <label class="field-title" for="cfg-archive_on_import" data-i18n="archiveImportTitle">導入後自動封存隱藏（Archived）</label>
+                <div class="field-desc" data-i18n="archiveImportDesc">主側邊欄完全不顯示新導入的 CLI 對話，隨時可於 App 切至 Archived Only 或 Ctrl+K 檢視。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="cfg-archive_on_import">
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 data-i18n="secRouting">專案歸類與標籤</h2>
+            <p class="card-sub" data-i18n="secRoutingDesc">決定 CLI 對話在 App 側邊欄中要歸入哪個專案分區。</p>
+          </div>
+
+          <div class="setting-list">
+            <div class="setting-col">
+              <label class="field-title" for="cfg-project_routing" data-i18n="routingModeTitle">專案歸類模式</label>
+              <select id="cfg-project_routing" class="select">
+                <option value="match" data-i18n="routingMatch">自動匹配現有 App 專案（match）</option>
+                <option value="standalone" data-i18n="routingStandalone">全部收進底部可折疊 Standalone 區（standalone）</option>
+                <option value="dedicated" data-i18n="routingDedicated">全部歸入單一指定專案（dedicated）</option>
+                <option value="keep" data-i18n="routingKeep">保留原始 CLI 專案 ID（keep）</option>
+              </select>
+            </div>
+
+            <div id="row-fallback-standalone" class="setting-row setting-sub">
+              <div class="field-meta">
+                <label class="field-title" for="cfg-fallback_unmatched_to_standalone" data-i18n="fallbackStandaloneTitle">未匹配專案時歸入 Standalone 區</label>
+                <div class="field-desc" data-i18n="fallbackStandaloneDesc">將無法匹配工作區的 default-cli-project 改設為 outside-of-project，避免在側邊欄遺失。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="cfg-fallback_unmatched_to_standalone">
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+
+            <div id="row-dedicated-project" class="setting-col setting-sub hidden">
+              <label class="field-title" for="cfg-dedicated_project_select" data-i18n="dedicatedProjTitle">指定目標專案</label>
+              <div class="split-row">
+                <select id="cfg-dedicated_project_select" class="select"></select>
+                <input type="text" id="cfg-dedicated_project_id" class="input" placeholder="project-id" autocomplete="off">
+              </div>
+              <div class="field-desc" data-i18n="dedicatedProjDesc">從現有專案選擇，或手動輸入專案 ID。</div>
+            </div>
+
+            <div class="setting-col">
+              <label class="field-title" for="tag-input" data-i18n="importTagsTitle">導入時自動附加標籤（import_tags）</label>
+              <div class="chip-editor">
+                <div id="chips-import_tags" class="chips"></div>
+                <div class="chip-input-row">
+                  <input type="text" id="tag-input" class="input" placeholder="cli-sync" autocomplete="off">
+                  <button type="button" id="btn-add-tag" class="btn btn-secondary btn-sm" data-i18n="add">新增</button>
+                </div>
+              </div>
+              <div class="field-desc" data-i18n="importTagsDesc">寫入 annotations.tags（預設 cli-sync），方便透過 API 區分同步來源。</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 data-i18n="secBehavior">同步引擎選項</h2>
+            <p class="card-sub" data-i18n="secBehaviorDesc">控制監看頻率、附件複製與即時熱重載行為。</p>
+          </div>
+
+          <div class="setting-list">
+            <div class="setting-row">
+              <div class="field-meta">
+                <label class="field-title" for="cfg-interval" data-i18n="intervalTitle">輪詢監看間隔（秒）</label>
+                <div class="field-desc" data-i18n="intervalDesc">背景 Sidecar 掃描新 CLI 對話的頻率（0.5–3600 秒，預設 3 秒）。</div>
+              </div>
+              <input type="number" id="cfg-interval" min="0.5" max="3600" step="0.5" class="input input-num">
+            </div>
+
+            <div class="setting-row">
+              <div class="field-meta">
+                <label class="field-title" for="cfg-copy_brain" data-i18n="copyBrainTitle">增量複製 brain/ 產物與日誌</label>
+                <div class="field-desc" data-i18n="copyBrainDesc">同步 CLI 對話產生的 Markdown 報告、圖檔與工作紀錄至 App。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="cfg-copy_brain">
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="field-meta">
+                <label class="field-title" for="cfg-auto_title" data-i18n="autoTitleTitle">自動補全無標題對話名稱</label>
+                <div class="field-desc" data-i18n="autoTitleDesc">為無標題（如 -p 單次執行）對話自動產生 [CLI · 資料夾] 摘要標題。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="cfg-auto_title">
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="field-meta">
+                <label class="field-title" for="cfg-hot_reload" data-i18n="hotReloadTitle">即時熱重載（免重啟 App）</label>
+                <div class="field-desc" data-i18n="hotReloadDesc">透過本機 Language Server 立即將新對話載入側邊欄與全文搜尋索引。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="cfg-hot_reload">
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="field-meta">
+                <label class="field-title" for="cfg-include_active" data-i18n="includeActiveTitle">包含進行中的 CLI 會話</label>
+                <div class="field-desc" data-i18n="includeActiveDesc">預設關閉（跳過正被鎖定或含 -wal 的活動會話以確保快照完整）。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="cfg-include_active">
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="field-meta">
+                <label class="field-title" for="cfg-reimport_deleted" data-i18n="reimportDeletedTitle">重新導入已在 App 手動刪除的對話</label>
+                <div class="field-desc" data-i18n="reimportDeletedDesc">預設關閉（尊重手動刪除，不讓已刪對話復活）。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="cfg-reimport_deleted">
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="card-foot">
+            <span id="config-path-label" class="mono-meta"></span>
+            <button id="btn-reset" type="button" class="btn btn-danger-ghost btn-sm" data-i18n="resetDefaults">恢復預設值</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Filters -->
+      <section id="panel-filters" class="panel" role="tabpanel">
+        <div class="card">
+          <div class="card-head">
+            <h2 data-i18n="secFilterSession">會話類型與長度門檻</h2>
+            <p class="card-sub" data-i18n="secFilterSessionDesc">在同步前直接篩除不需要的 CLI 紀錄（例如自動化腳本觸發的 -p 非互動對話）。</p>
+          </div>
+
+          <div class="setting-list">
+            <div class="setting-row">
+              <div class="field-meta">
+                <label class="field-title" for="flt-exclude_non_interactive" data-i18n="excludeNonIntTitle">排除非互動式（-p / headless）CLI 對話</label>
+                <div class="field-desc" data-i18n="excludeNonIntDesc">僅保留互動式終端機對話，大幅減少自動化指令產生的雜訊。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="flt-exclude_non_interactive">
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+
+            <div class="setting-col">
+              <label class="field-title" for="flt-interaction-preset" data-i18n="interactionModeTitle">互動模式精細過濾（interaction_modes）</label>
+              <select id="flt-interaction-preset" class="select">
+                <option value="all" data-i18n="modeAll">不限制（全部互動模式）</option>
+                <option value="interactive" data-i18n="modeInteractive">僅互動式會話（mode = 1）</option>
+                <option value="non_interactive" data-i18n="modeNonInteractive">僅非互動式 -p 會話（mode = 2）</option>
+              </select>
+            </div>
+
+            <div class="setting-row">
+              <div class="field-meta">
+                <label class="field-title" for="flt-min_steps" data-i18n="minStepsTitle">最少步驟門檻（min_steps）</label>
+                <div class="field-desc" data-i18n="minStepsDesc">步驟數小於此值的空白或極短對話將被略過（預設 1）。</div>
+              </div>
+              <input type="number" id="flt-min_steps" min="0" max="10000" step="1" class="input input-num">
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 data-i18n="secFilterProject">專案白名單與黑名單</h2>
+            <p class="card-sub" data-i18n="secFilterProjectDesc">依專案 ID 精準限定要同步或略過的專案（白名單非空時僅同步符合項目）。</p>
+          </div>
+
+          <div class="setting-list">
+            <div class="setting-col">
+              <label class="field-title" data-i18n="includeProjectsTitle">僅同步以下專案（include_projects）</label>
+              <div id="chips-include_projects" class="chips"></div>
+              <div class="split-row">
+                <select id="pick-include_projects" class="select"></select>
+                <input type="text" id="input-include_projects" class="input" placeholder="project-id" autocomplete="off">
+                <button type="button" id="btn-add-include_projects" class="btn btn-secondary btn-sm" data-i18n="add">新增</button>
+              </div>
+            </div>
+
+            <div class="setting-col">
+              <label class="field-title" data-i18n="excludeProjectsTitle">排除以下專案（exclude_projects）</label>
+              <div id="chips-exclude_projects" class="chips"></div>
+              <div class="split-row">
+                <select id="pick-exclude_projects" class="select"></select>
+                <input type="text" id="input-exclude_projects" class="input" placeholder="project-id" autocomplete="off">
+                <button type="button" id="btn-add-exclude_projects" class="btn btn-secondary btn-sm" data-i18n="add">新增</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 data-i18n="secFilterWorkspace">工作區路徑與標題正規過濾</h2>
+            <p class="card-sub" data-i18n="secFilterWorkspaceDesc">每行一條規則；留空表示不限制。</p>
+          </div>
+
+          <div class="setting-list">
+            <div class="setting-col">
+              <label class="field-title" for="flt-include_workspace_patterns" data-i18n="incWsTitle">工作區路徑白名單（include_workspace_patterns）</label>
+              <textarea id="flt-include_workspace_patterns" class="textarea" rows="3" placeholder="*/projects/*"></textarea>
+              <div class="field-desc" data-i18n="wsPatternHint">支援萬用字元（fnmatch，例如 */tmp/* 或 *scratch*），不區分大小寫。</div>
+            </div>
+
+            <div class="setting-col">
+              <label class="field-title" for="flt-exclude_workspace_patterns" data-i18n="excWsTitle">工作區路徑黑名單（exclude_workspace_patterns）</label>
+              <textarea id="flt-exclude_workspace_patterns" class="textarea" rows="3" placeholder="*/tmp/*&#10;*/scratch/*"></textarea>
+            </div>
+
+            <div class="setting-col">
+              <label class="field-title" for="flt-exclude_title_regex" data-i18n="excTitleRegexTitle">標題排除正規表達式（exclude_title_regex）</label>
+              <textarea id="flt-exclude_title_regex" class="textarea mono" rows="3" placeholder="^\[test\]&#10;^ping$"></textarea>
+              <div id="regex-validation-msg" class="field-error hidden"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Batch Actions -->
+      <section id="panel-actions" class="panel" role="tabpanel">
+        <div class="card">
+          <div class="card-head">
+            <h2 data-i18n="secBatchTitle">既有已同步對話一鍵操作</h2>
+            <p class="card-sub" data-i18n="secBatchDesc">變更設定只會自動影響未來的同步；使用下方按鈕可立即將規則套用至所有已經導入 App 的 CLI 對話。</p>
+          </div>
+
+          <div class="action-grid">
+            <div class="action-card action-highlight">
+              <div class="action-title" data-i18n="actApplyExistingTitle">立即套用目前設定至既有對話</div>
+              <div class="action-desc" data-i18n="actApplyExistingDesc">依目前設定一次對所有已導入 CLI 對話套用已讀、封存與置底狀態。</div>
+              <button type="button" class="btn btn-primary btn-sm" data-action="apply_existing" data-i18n="actApplyExistingBtn">套用至既有對話</button>
+            </div>
+
+            <div class="action-card">
+              <div class="action-title" data-i18n="actHideTitle">一鍵隱藏全部 CLI 對話</div>
+              <div class="action-desc" data-i18n="actHideDesc">將所有已導入 CLI 對話標記為 Archived，立即從主側邊欄隱藏（不刪資料）。</div>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="hide_imported" data-i18n="actHideBtn">全部隱藏（封存）</button>
+            </div>
+
+            <div class="action-card">
+              <div class="action-title" data-i18n="actShowTitle">一鍵顯示全部 CLI 對話</div>
+              <div class="action-desc" data-i18n="actShowDesc">取消封存所有已導入 CLI 對話，重新顯示於主側邊欄。</div>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="show_imported" data-i18n="actShowBtn">全部顯示（取消封存）</button>
+            </div>
+
+            <div class="action-card">
+              <div class="action-title" data-i18n="actReadTitle">一鍵全部標為已讀</div>
+              <div class="action-desc" data-i18n="actReadDesc">原地補寫閱讀時間戳並消除未讀紅/藍點，無須重建 UUID。</div>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="mark_imported_read" data-i18n="actReadBtn">全部標為已讀</button>
+            </div>
+
+            <div class="action-card">
+              <div class="action-title" data-i18n="actSortBottomTitle">一鍵全部排序置底</div>
+              <div class="action-desc" data-i18n="actSortBottomDesc">以目前設定的位移年數，透過安全 Hot-Replace 將既有 CLI 對話沉底。</div>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="apply_sort_to_bottom" data-i18n="actSortBottomBtn">套用排序置底</button>
+            </div>
+
+            <div class="action-card">
+              <div class="action-title" data-i18n="actRestoreTsTitle">還原原始時間戳</div>
+              <div class="action-desc" data-i18n="actRestoreTsDesc">取消置底，從來源 CLI DB 還原原本的時間戳順序。</div>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="restore_timestamps" data-i18n="actRestoreTsBtn">還原原始時間</button>
+            </div>
+
+            <div class="action-card">
+              <div class="action-title" data-i18n="actForceSyncTitle">強制立即同步一次</div>
+              <div class="action-desc" data-i18n="actForceSyncDesc">立刻掃描並同步最新 CLI 對話（即使已暫停自動同步亦會單次執行）。</div>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="sync_now" data-force="1" data-i18n="actForceSyncBtn">強制執行同步</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 data-i18n="secLastAction">最近執行結果與 Sidecar 狀態</h2>
+          </div>
+          <div id="last-action-box" class="status-box" data-i18n="noActionYet">尚未執行任何批次操作。</div>
+        </div>
+      </section>
+
+      <!-- Tab 4: Synced History -->
+      <section id="panel-history" class="panel" role="tabpanel">
+        <div class="card">
+          <div class="history-toolbar">
+            <input type="search" id="hist-search" class="input" placeholder="搜尋標題、UUID、專案…" autocomplete="off">
+            <select id="hist-state" class="select select-sm">
+              <option value="all" data-i18n="histAll">全部狀態</option>
+              <option value="visible" data-i18n="histVisible">顯示中</option>
+              <option value="archived" data-i18n="histArchived">已封存</option>
+              <option value="deleted" data-i18n="histDeleted">App 已刪除</option>
+            </select>
+            <select id="hist-project" class="select select-sm">
+              <option value="all" data-i18n="histAllProj">全部專案</option>
+            </select>
+          </div>
+
+          <div id="selection-bar" class="selection-bar hidden">
+            <span id="selection-count" class="selection-count"></span>
+            <div class="selection-actions">
+              <button type="button" class="btn btn-secondary btn-xs" data-sel-action="hide_imported" data-i18n="selHide">隱藏</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-sel-action="show_imported" data-i18n="selShow">顯示</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-sel-action="mark_imported_read" data-i18n="selRead">標已讀</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-sel-action="apply_sort_to_bottom" data-i18n="selSort">置底</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-clear-sel" data-i18n="selClear">清除選取</button>
+            </div>
+          </div>
+
+          <div class="history-head">
+            <label class="checkbox-label">
+              <input type="checkbox" id="hist-select-all">
+              <span id="hist-summary-text"></span>
+            </label>
+          </div>
+
+          <div id="history-list" class="history-list" role="list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Dirty Save Bar -->
+  <div id="save-bar" class="save-bar hidden" role="region" aria-live="polite">
+    <div class="save-bar-inner">
+      <span class="save-bar-text" data-i18n="unsavedChanges">有尚未儲存的設定變更</span>
+      <div class="save-bar-actions">
+        <button id="btn-discard" type="button" class="btn btn-ghost btn-sm" data-i18n="discard">放棄變更</button>
+        <button id="btn-save" type="button" class="btn btn-primary btn-sm" data-i18n="saveApply">儲存並熱套用</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

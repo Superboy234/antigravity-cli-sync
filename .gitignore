@@ -9,5 +9,6 @@ venv/
 *.pbtxt
 *.log
 sidecars/sync/sidecar.json
+sidecars/settings/sidecar.json
 .DS_Store
 Thumbs.db

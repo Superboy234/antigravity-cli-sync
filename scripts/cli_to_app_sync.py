@@ -2,27 +2,42 @@
 """Safe CLI -> App conversation clone-sync & live Sidecar daemon for Antigravity.
 
 Features:
-- Defaults to `--dry-run` (read-only preview) unless `--apply` or `--watch` is passed.
-- Uses non-blocking OS file lock probing (`LockFileEx` on Windows / `flock` on POSIX)
-  on `presence/<uuid>.lock` and `-wal` checks to skip active CLI sessions.
-- Uses SQLite online `backup()` API for crash-safe read snapshots.
-- Clones completed CLI conversations into `~/.gemini/antigravity/conversations/`
-  with fresh UUIDs, automatic workspace-URI project mapping, incremental `brain/`
-  copying, and smart auto-titles for untitled sessions.
-- When running inside a managed Antigravity Sidecar with inherited
-  `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`, uses the local
-  `product.v1.ConversationService` API for instant live sidebar + search loading
-  and atomic Hot-Replace on continued CLI sessions (preserving App annotations).
-- App-side divergence guard and deletion respect prevent overwriting or
-  resurrecting conversations modified or deleted in the App.
+- Defaults to `--dry-run` (read-only preview) unless `--apply`, `--watch`, or a
+  batch management action is passed.
+- Hot-reloads `~/.gemini/antigravity/cli_sync_config.json` on file change
+  (mtime/size check) without restarting the Sidecar; malformed JSON keeps the
+  last valid configuration and never crashes the daemon.
+- Readability & filtering controls:
+  - Pre-import filters: `enabled`, `min_steps`, `exclude_non_interactive`,
+    `interaction_modes`, `include_projects`, `exclude_projects`,
+    `include_workspace_patterns`, `exclude_workspace_patterns`, `exclude_title_regex`.
+  - App-native sidebar organization: `project_routing` (`match` / `standalone` /
+    `dedicated` / `keep`), `archive_on_import`, `import_tags`, plus one-click
+    batch actions (`--hide-imported`, `--show-imported`).
+  - Configurable `auto_mark_read` (and optional `inbox_auto_resolve`), plus
+    in-place `--mark-imported-read` for already-imported conversations.
+  - Configurable `sort_to_bottom` (with configurable year offset), shifting
+    cloned conversation timestamps losslessly while preserving exact relative
+    ordering among CLI conversations and never touching source CLI databases.
+- Safety guards built in:
+  - Non-blocking OS lock probing (`LockFileEx` on Windows / `flock` on POSIX)
+    on `presence/<uuid>.lock` and `-wal` checks to skip active CLI sessions.
+  - Crash-safe SQLite online `backup()` API for read snapshots.
+  - App-side divergence guard and manual deletion respect.
+  - Atomic Hot-Replace for continued CLI sessions and timestamp updates.
+  - Single-instance daemon lock and per-item atomic state persistence.
+- Zero third-party dependencies (Python 3 standard library only).
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime
+import fnmatch
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -35,9 +50,68 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from decode_proto_wire import parse_wire_fields, rewrite_length_delimited_fields
+from decode_proto_wire import (
+    MIN_TIMESTAMP_EPOCH,
+    parse_wire_fields,
+    rewrite_length_delimited_fields,
+    shift_nested_timestamp_fields,
+    shift_step_payload_timestamps,
+)
+
+CONFIG_SCHEMA_VERSION = 1
+CONFIG_FILENAME = "cli_sync_config.json"
+ACTION_REQUEST_FILENAME = "cli_sync_action_request.json"
+STATUS_FILENAME = "cli_sync_status.json"
+IMPORT_MAP_FILENAME = "cli_import_map.json"
+WATCH_LOCK_FILENAME = "cli_sync_watch.lock"
+
+SECONDS_PER_YEAR = 365 * 86400
+MIN_SORT_YEARS = 1
+MAX_SORT_YEARS = 25
+DEFAULT_SORT_TO_BOTTOM_YEARS = 10
+
+# Protobuf field numbers for timestamp synchronization in cloned conversation DBs
+TRAJECTORY_CREATED_AT_FIELD = 2
+STEP_PAYLOAD_METADATA_FIELD = 5
+STEP_METADATA_TIMESTAMP_FIELDS: Set[int] = {1, 6, 7, 8, 22, 32}
+
+VALID_PROJECT_ROUTING = ("match", "standalone", "dedicated", "keep")
+VALID_INTERACTION_MODES = (0, 1, 2)
+INTERACTION_MODE_NON_INTERACTIVE = 2
+STANDALONE_PROJECT_ID = "outside-of-project"
+DEFAULT_CLI_PROJECT_ID = "default-cli-project"
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "schema_version": CONFIG_SCHEMA_VERSION,
+    "enabled": True,
+    "interval": 3.0,
+    "copy_brain": True,
+    "auto_title": True,
+    "hot_reload": True,
+    "auto_mark_read": False,
+    "inbox_auto_resolve": False,
+    "sort_to_bottom": False,
+    "sort_to_bottom_years": DEFAULT_SORT_TO_BOTTOM_YEARS,
+    "archive_on_import": False,
+    "import_tags": ["cli-sync"],
+    "project_routing": "match",
+    "dedicated_project_id": "",
+    "fallback_unmatched_to_standalone": True,
+    "include_active": False,
+    "reimport_deleted": False,
+    "filters": {
+        "min_steps": 1,
+        "exclude_non_interactive": False,
+        "interaction_modes": [],
+        "include_projects": [],
+        "exclude_projects": [],
+        "include_workspace_patterns": [],
+        "exclude_workspace_patterns": [],
+        "exclude_title_regex": [],
+    },
+}
 
 GENERIC_LEAF_DIRS = {
     "_agy",
@@ -50,6 +124,331 @@ GENERIC_LEAF_DIRS = {
     "desktop",
     "documents",
 }
+
+
+def _now_utc_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    last_err: Optional[OSError] = None
+    for attempt in range(5):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError as exc:
+            last_err = exc
+            time.sleep(0.01 * (2**attempt))
+    try:
+        if tmp.exists():
+            tmp.unlink()
+    except OSError:
+        pass
+    if last_err is not None:
+        raise last_err
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    _atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def default_config() -> Dict[str, Any]:
+    return copy.deepcopy(DEFAULT_CONFIG)
+
+
+def _clean_str_list(val: Any, field_name: str, warnings: List[str]) -> List[str]:
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        warnings.append(f"'{field_name}' must be a list of strings; using default")
+        return []
+    out: List[str] = []
+    seen: Set[str] = set()
+    for item in val:
+        if not isinstance(item, str):
+            warnings.append(f"ignoring non-string item in '{field_name}'")
+            continue
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen:
+            out.append(cleaned)
+            seen.add(cleaned)
+    return out
+
+
+def normalize_config(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
+    """Validate and merge raw JSON config onto DEFAULT_CONFIG safely."""
+    cfg = default_config()
+    warnings: List[str] = []
+    if not isinstance(raw, dict):
+        return cfg, ["config root must be a JSON object"]
+
+    bool_keys = (
+        "enabled",
+        "copy_brain",
+        "auto_title",
+        "hot_reload",
+        "auto_mark_read",
+        "inbox_auto_resolve",
+        "sort_to_bottom",
+        "archive_on_import",
+        "fallback_unmatched_to_standalone",
+        "include_active",
+        "reimport_deleted",
+    )
+    for k in bool_keys:
+        if k in raw:
+            if isinstance(raw[k], bool):
+                cfg[k] = raw[k]
+            else:
+                warnings.append(f"'{k}' must be boolean; using default {cfg[k]}")
+
+    if "interval" in raw:
+        v = raw["interval"]
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.5 <= float(v) <= 3600.0:
+            cfg["interval"] = float(v)
+        else:
+            warnings.append("'interval' must be a number between 0.5 and 3600; using default")
+
+    if "sort_to_bottom_years" in raw:
+        v = raw["sort_to_bottom_years"]
+        if isinstance(v, int) and not isinstance(v, bool) and MIN_SORT_YEARS <= v <= MAX_SORT_YEARS:
+            cfg["sort_to_bottom_years"] = v
+        else:
+            warnings.append(
+                f"'sort_to_bottom_years' must be an integer in [{MIN_SORT_YEARS}, {MAX_SORT_YEARS}]; using default"
+            )
+
+    if "project_routing" in raw:
+        v = raw["project_routing"]
+        if isinstance(v, str) and v in VALID_PROJECT_ROUTING:
+            cfg["project_routing"] = v
+        else:
+            warnings.append(
+                f"'project_routing' must be one of {VALID_PROJECT_ROUTING}; using default 'match'"
+            )
+
+    if "dedicated_project_id" in raw:
+        v = raw["dedicated_project_id"]
+        if isinstance(v, str):
+            cfg["dedicated_project_id"] = v.strip()
+        elif v is None:
+            cfg["dedicated_project_id"] = ""
+        else:
+            warnings.append("'dedicated_project_id' must be a string; using default")
+
+    if "import_tags" in raw:
+        cfg["import_tags"] = _clean_str_list(raw["import_tags"], "import_tags", warnings)
+
+    raw_filters = raw.get("filters")
+    if raw_filters is not None:
+        if not isinstance(raw_filters, dict):
+            warnings.append("'filters' must be a JSON object; using defaults")
+        else:
+            fcfg = cfg["filters"]
+            if "min_steps" in raw_filters:
+                v = raw_filters["min_steps"]
+                if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                    fcfg["min_steps"] = v
+                else:
+                    warnings.append("'filters.min_steps' must be a non-negative integer; using default")
+
+            if "exclude_non_interactive" in raw_filters:
+                v = raw_filters["exclude_non_interactive"]
+                if isinstance(v, bool):
+                    fcfg["exclude_non_interactive"] = v
+                else:
+                    warnings.append("'filters.exclude_non_interactive' must be boolean; using default")
+
+            if "interaction_modes" in raw_filters:
+                v = raw_filters["interaction_modes"]
+                if v is None:
+                    fcfg["interaction_modes"] = []
+                elif isinstance(v, list):
+                    modes: List[int] = []
+                    for m in v:
+                        if isinstance(m, int) and not isinstance(m, bool) and m in VALID_INTERACTION_MODES:
+                            if m not in modes:
+                                modes.append(m)
+                        else:
+                            warnings.append(f"ignoring invalid interaction mode: {m!r}")
+                    fcfg["interaction_modes"] = modes
+                else:
+                    warnings.append("'filters.interaction_modes' must be a list of integers")
+
+            for lk in (
+                "include_projects",
+                "exclude_projects",
+                "include_workspace_patterns",
+                "exclude_workspace_patterns",
+                "exclude_title_regex",
+            ):
+                if lk in raw_filters:
+                    fcfg[lk] = _clean_str_list(raw_filters[lk], f"filters.{lk}", warnings)
+
+            # Pre-validate regex patterns so bad patterns warn once and never crash sync passes
+            valid_regexes: List[str] = []
+            for pat in fcfg["exclude_title_regex"]:
+                try:
+                    re.compile(pat, re.IGNORECASE)
+                    valid_regexes.append(pat)
+                except re.error as e:
+                    warnings.append(f"invalid regex in 'filters.exclude_title_regex' ({pat!r}): {e}")
+            fcfg["exclude_title_regex"] = valid_regexes
+
+    cfg["schema_version"] = CONFIG_SCHEMA_VERSION
+    return cfg, warnings
+
+
+class HotConfigLoader:
+    """Stat-based hot config loader resilient to missing or malformed JSON files."""
+
+    def __init__(self, config_path: Path) -> None:
+        self.config_path = config_path
+        self._loaded_once = False
+        self._last_stat: Optional[Tuple[int, int]] = None
+        self._last_good_config: Dict[str, Any] = default_config()
+        self._last_error: Optional[str] = None
+        self._last_warnings: List[str] = []
+
+    def _current_stat(self) -> Optional[Tuple[int, int]]:
+        try:
+            st = self.config_path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def has_stat_changed(self) -> bool:
+        if not self._loaded_once:
+            return True
+        return self._current_stat() != self._last_stat
+
+    @property
+    def current_config(self) -> Dict[str, Any]:
+        return copy.deepcopy(self._last_good_config)
+
+    @property
+    def last_error(self) -> Optional[str]:
+        return self._last_error
+
+    def load_if_changed(self, *, quiet: bool = False) -> Tuple[Dict[str, Any], bool, Optional[str]]:
+        """Reload config only when file stat changes.
+
+        Returns `(effective_config, changed, error_message)`.
+        """
+        cur_stat = self._current_stat()
+        if self._loaded_once and cur_stat == self._last_stat:
+            return copy.deepcopy(self._last_good_config), False, self._last_error
+
+        was_loaded = self._loaded_once
+        prev_stat = self._last_stat
+        self._loaded_once = True
+        self._last_stat = cur_stat
+
+        if cur_stat is None:
+            changed = was_loaded and prev_stat is not None
+            self._last_good_config = default_config()
+            self._last_error = None
+            self._last_warnings = []
+            if changed and not quiet:
+                print(
+                    f"[CONFIG] Config file removed ({self.config_path}); reverted to defaults.",
+                    flush=True,
+                )
+            return copy.deepcopy(self._last_good_config), changed, None
+
+        try:
+            raw_text = self.config_path.read_text(encoding="utf-8")
+            parsed = json.loads(raw_text)
+        except Exception as e:
+            err = f"Failed to parse {self.config_path.name}: {e}"
+            self._last_error = err
+            if not quiet:
+                print(
+                    f"[WARN] {err}; keeping last valid configuration.",
+                    flush=True,
+                )
+            return copy.deepcopy(self._last_good_config), False, err
+
+        if not isinstance(parsed, dict):
+            err = f"Invalid {self.config_path.name}: root must be a JSON object"
+            self._last_error = err
+            if not quiet:
+                print(
+                    f"[WARN] {err}; keeping last valid configuration.",
+                    flush=True,
+                )
+            return copy.deepcopy(self._last_good_config), False, err
+
+        cfg, warnings = normalize_config(parsed)
+        changed = (not was_loaded) or (cfg != self._last_good_config) or (self._last_error is not None)
+        self._last_good_config = cfg
+        self._last_error = None
+        self._last_warnings = warnings
+        if not quiet:
+            for w in warnings:
+                print(f"[WARN] Config: {w}", flush=True)
+            if was_loaded and changed:
+                print(
+                    f"[CONFIG] Hot-reloaded {self.config_path.name} | "
+                    f"enabled={cfg['enabled']} | routing={cfg['project_routing']} | "
+                    f"archive={cfg['archive_on_import']} | auto_read={cfg['auto_mark_read']} | "
+                    f"sort_bottom={cfg['sort_to_bottom']}({cfg['sort_to_bottom_years']}y) | "
+                    f"excl_non_int={cfg['filters']['exclude_non_interactive']}",
+                    flush=True,
+                )
+        return copy.deepcopy(self._last_good_config), changed, None
+
+
+def merge_cli_overrides(base_cfg: Dict[str, Any], args: argparse.Namespace) -> Dict[str, Any]:
+    """Overlay explicit CLI flags (non-None) on top of loaded config."""
+    cfg = copy.deepcopy(base_cfg)
+    fcfg = cfg["filters"]
+
+    direct_keys = (
+        "enabled",
+        "interval",
+        "copy_brain",
+        "auto_title",
+        "hot_reload",
+        "auto_mark_read",
+        "inbox_auto_resolve",
+        "sort_to_bottom",
+        "sort_to_bottom_years",
+        "archive_on_import",
+        "project_routing",
+        "dedicated_project_id",
+        "fallback_unmatched_to_standalone",
+        "include_active",
+        "reimport_deleted",
+    )
+    for k in direct_keys:
+        val = getattr(args, k, None)
+        if val is not None:
+            cfg[k] = val
+
+    # Legacy --keep-project compatibility
+    if getattr(args, "keep_project", False) and getattr(args, "project_routing", None) is None:
+        cfg["project_routing"] = "keep"
+
+    if getattr(args, "no_import_tags", False):
+        cfg["import_tags"] = []
+    elif getattr(args, "import_tags", None) is not None:
+        cfg["import_tags"] = [t.strip() for t in args.import_tags if t and t.strip()]
+
+    if getattr(args, "min_steps", None) is not None:
+        fcfg["min_steps"] = max(0, int(args.min_steps))
+    if getattr(args, "exclude_non_interactive", None) is not None:
+        fcfg["exclude_non_interactive"] = bool(args.exclude_non_interactive)
+
+    # Re-clamp numeric values in case CLI supplied out-of-range numbers
+    cfg["interval"] = max(0.5, min(3600.0, float(cfg["interval"])))
+    cfg["sort_to_bottom_years"] = max(
+        MIN_SORT_YEARS, min(MAX_SORT_YEARS, int(cfg["sort_to_bottom_years"]))
+    )
+    return cfg
 
 
 def normalize_uri_to_path(uri: str) -> Optional[str]:
@@ -77,7 +476,6 @@ def extract_folder_tag(uris: List[str]) -> str:
         norm = normalize_uri_to_path(uri)
         if not norm:
             continue
-        # Re-decode preserving original case for readability
         s = uri.strip()
         if s.lower().startswith("file:///"):
             raw = s[8:]
@@ -89,7 +487,6 @@ def extract_folder_tag(uris: List[str]) -> str:
         parts = [p for p in raw.split("/") if p and not (len(p) == 2 and p[1] == ":")]
         if not parts:
             continue
-        # Skip generic user home root like Users/<name>
         if len(parts) <= 2 and parts[0].lower() == "users":
             continue
         leaf = parts[-1]
@@ -112,7 +509,7 @@ def load_app_projects(projects_dir: Path) -> List[Tuple[str, str, str]]:
         except Exception:
             continue
         pid = obj.get("id") or p.stem
-        if pid in ("default-cli-project", "outside-of-project"):
+        if pid in (DEFAULT_CLI_PROJECT_ID, STANDALONE_PROJECT_ID):
             continue
         pname = obj.get("name") or pid
         resources = (obj.get("projectResources") or {}).get("resources") or []
@@ -133,6 +530,25 @@ def load_app_projects(projects_dir: Path) -> List[Tuple[str, str, str]]:
     return entries
 
 
+def load_project_name_map(projects_dir: Path) -> Dict[str, str]:
+    """Return {project_id: project_name} for registered App projects plus built-in buckets."""
+    names: Dict[str, str] = {
+        STANDALONE_PROJECT_ID: "Standalone",
+        DEFAULT_CLI_PROJECT_ID: DEFAULT_CLI_PROJECT_ID,
+    }
+    if not projects_dir.exists():
+        return names
+    for p in projects_dir.glob("*.json"):
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        pid = obj.get("id") or p.stem
+        pname = obj.get("name") or pid
+        names[pid] = pname
+    return names
+
+
 def match_project_for_uris(
     uris: List[str], projects: List[Tuple[str, str, str]]
 ) -> Optional[Tuple[str, str]]:
@@ -143,6 +559,122 @@ def match_project_for_uris(
         for proj_path, pid, pname in projects:
             if norm == proj_path or norm.startswith(proj_path + "/"):
                 return pid, pname
+    return None
+
+
+def resolve_target_project(
+    *,
+    orig_proj: Optional[str],
+    uris: List[str],
+    proj_list: List[Tuple[str, str, str]],
+    project_routing: str,
+    dedicated_project_id: str,
+    fallback_unmatched_to_standalone: bool,
+    existing_target_project_id: Optional[str] = None,
+    prefer_existing: bool = True,
+) -> Tuple[Optional[str], str, bool]:
+    """Resolve target project ID according to `project_routing`.
+
+    Returns `(target_project_id, label_for_log, was_remapped)`.
+    """
+    if prefer_existing and existing_target_project_id:
+        return existing_target_project_id, f"kept:{existing_target_project_id[:12]}", False
+
+    if project_routing == "keep":
+        return orig_proj, orig_proj or "(none)", False
+
+    if project_routing == "standalone":
+        remapped = orig_proj != STANDALONE_PROJECT_ID
+        return STANDALONE_PROJECT_ID, "standalone", remapped
+
+    if project_routing == "dedicated":
+        target = dedicated_project_id.strip() if dedicated_project_id else STANDALONE_PROJECT_ID
+        if not target:
+            target = STANDALONE_PROJECT_ID
+        remapped = orig_proj != target
+        return target, f"dedicated:{target[:12]}", remapped
+
+    # Default: "match"
+    if orig_proj in (None, "", DEFAULT_CLI_PROJECT_ID):
+        matched = match_project_for_uris(uris, proj_list)
+        if matched:
+            return matched[0], f"mapped:{matched[0][:8]}..", True
+        if fallback_unmatched_to_standalone:
+            return STANDALONE_PROJECT_ID, "standalone(fallback)", orig_proj != STANDALONE_PROJECT_ID
+    return orig_proj, orig_proj or "(none)", False
+
+
+def _match_workspace_pattern(norm_path: str, pattern: str) -> bool:
+    pat = pattern.strip().replace("\\", "/").lower()
+    if not pat:
+        return False
+    if any(ch in pat for ch in ("*", "?", "[")):
+        return fnmatch.fnmatch(norm_path, pat)
+    return pat in norm_path
+
+
+def evaluate_filters(
+    *,
+    filters_cfg: Dict[str, Any],
+    steps: int,
+    interaction_mode: Optional[int],
+    uris: List[str],
+    orig_proj: Optional[str],
+    target_proj: Optional[str],
+    project_names: Dict[str, str],
+    title_candidates: Sequence[str],
+) -> Optional[str]:
+    """Return None if conversation passes all filters, or a short reason string if excluded."""
+    min_steps = int(filters_cfg.get("min_steps", 1))
+    if steps < min_steps:
+        return "min_steps"
+
+    if filters_cfg.get("exclude_non_interactive") and interaction_mode == INTERACTION_MODE_NON_INTERACTIVE:
+        return "non_interactive"
+
+    allowed_modes = filters_cfg.get("interaction_modes") or []
+    if allowed_modes:
+        if interaction_mode is None or interaction_mode not in allowed_modes:
+            return "interaction_mode"
+
+    norm_paths = [p for p in (normalize_uri_to_path(u) for u in uris) if p]
+
+    excl_ws = filters_cfg.get("exclude_workspace_patterns") or []
+    if excl_ws and any(_match_workspace_pattern(p, pat) for p in norm_paths for pat in excl_ws):
+        return "exclude_workspace"
+
+    incl_ws = filters_cfg.get("include_workspace_patterns") or []
+    if incl_ws:
+        if not any(_match_workspace_pattern(p, pat) for p in norm_paths for pat in incl_ws):
+            return "include_workspace"
+
+    proj_tokens: Set[str] = set()
+    for pid in (orig_proj, target_proj):
+        if pid:
+            proj_tokens.add(pid.lower())
+            pname = project_names.get(pid)
+            if pname:
+                proj_tokens.add(pname.lower())
+
+    excl_projs = {p.lower() for p in (filters_cfg.get("exclude_projects") or []) if p}
+    if excl_projs and (proj_tokens & excl_projs):
+        return "exclude_project"
+
+    incl_projs = {p.lower() for p in (filters_cfg.get("include_projects") or []) if p}
+    if incl_projs and not (proj_tokens & incl_projs):
+        return "include_project"
+
+    excl_regexes = filters_cfg.get("exclude_title_regex") or []
+    if excl_regexes:
+        non_empty_titles = [t for t in title_candidates if t]
+        for pat in excl_regexes:
+            try:
+                rx = re.compile(pat, re.IGNORECASE)
+            except re.error:
+                continue
+            if any(rx.search(t) for t in non_empty_titles):
+                return "exclude_title"
+
     return None
 
 
@@ -253,7 +785,7 @@ class SingleInstanceLock:
         self.lock_path = lock_path
         self._handle: Any = None
 
-    def acquire(self) -> bool:
+    def _try_acquire(self) -> bool:
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         if os.name == "nt":
             import ctypes
@@ -263,6 +795,7 @@ class SingleInstanceLock:
             GENERIC_WRITE = 0x40000000
             FILE_SHARE_READ = 0x00000001
             FILE_SHARE_WRITE = 0x00000002
+            FILE_SHARE_DELETE = 0x00000004
             OPEN_ALWAYS = 4
             INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
             LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
@@ -282,7 +815,7 @@ class SingleInstanceLock:
             h = k32.CreateFileW(
                 str(self.lock_path),
                 GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 None,
                 OPEN_ALWAYS,
                 0,
@@ -316,10 +849,29 @@ class SingleInstanceLock:
             self._handle = fh
             return True
 
+    def acquire(self, wait_seconds: float = 0.0, poll_interval: float = 0.25) -> bool:
+        """Acquire exclusive lock, optionally waiting up to `wait_seconds` for handoff."""
+        if self._try_acquire():
+            return True
+        if wait_seconds <= 0:
+            return False
+        deadline = time.monotonic() + float(wait_seconds)
+        sleep_step = max(0.02, float(poll_interval))
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(sleep_step, remaining))
+            if self._try_acquire():
+                return True
+        return False
+
     def release(self) -> None:
         if not self._handle:
             return
         if os.name == "nt":
+            import ctypes
+
             k32, h, ov = self._handle
             try:
                 k32.UnlockFileEx(h, 0, 1, 0, ctypes.byref(ov))
@@ -392,20 +944,305 @@ def escape_pbtxt_string(s: str) -> str:
     return cleaned
 
 
+def _unescape_pbtxt_string(raw: str) -> str:
+    """Unescape protobuf text-format string literals including octal UTF-8 sequences."""
+    out: List[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt == "n":
+                out.append("\n")
+                i += 2
+            elif nxt == "r":
+                out.append("\r")
+                i += 2
+            elif nxt == "t":
+                out.append("\t")
+                i += 2
+            elif nxt in ('"', "'", "\\"):
+                out.append(nxt)
+                i += 2
+            elif nxt in "01234567":
+                byte_buf = bytearray()
+                while i + 1 < n and raw[i] == "\\" and raw[i + 1] in "01234567":
+                    m = re.match(r"[0-7]{1,3}", raw[i + 1 : i + 4])
+                    if not m:
+                        break
+                    byte_buf.append(int(m.group(0), 8) & 0xFF)
+                    i += 1 + len(m.group(0))
+                out.append(byte_buf.decode("utf-8", errors="replace"))
+            else:
+                out.append(nxt)
+                i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _scan_pbtxt_entries(txt: str) -> List[Tuple[str, str, str]]:
+    """Tokenize top-level protobuf text-format fields (single-line or multi-line).
+
+    Returns list of `(field_name, raw_value_slice, full_entry_text)` without being
+    fooled by keywords embedded inside quoted string literals or nested messages.
+    """
+    entries: List[Tuple[str, str, str]] = []
+    n = len(txt)
+    pos = 0
+
+    def _skip_ws_and_comments(idx: int) -> int:
+        while idx < n:
+            ch = txt[idx]
+            if ch in " \t\r\n,;":
+                idx += 1
+            elif ch == "#":
+                nl = txt.find("\n", idx)
+                idx = n if nl == -1 else nl + 1
+            else:
+                break
+        return idx
+
+    def _scan_quoted(idx: int) -> int:
+        quote = txt[idx]
+        idx += 1
+        while idx < n:
+            ch = txt[idx]
+            if ch == "\\" and idx + 1 < n:
+                idx += 2
+            elif ch == quote:
+                return idx + 1
+            else:
+                idx += 1
+        return n
+
+    def _scan_block(idx: int) -> int:
+        open_ch = txt[idx]
+        close_ch = "}" if open_ch == "{" else ">"
+        depth = 0
+        while idx < n:
+            ch = txt[idx]
+            if ch in ('"', "'"):
+                idx = _scan_quoted(idx)
+                continue
+            if ch == "#":
+                nl = txt.find("\n", idx)
+                idx = n if nl == -1 else nl + 1
+                continue
+            if ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return idx + 1
+            idx += 1
+        return n
+
+    while True:
+        pos = _skip_ws_and_comments(pos)
+        if pos >= n:
+            break
+        entry_start = pos
+        if txt[pos] == "[":
+            end_br = txt.find("]", pos)
+            if end_br == -1:
+                break
+            field_name = txt[pos : end_br + 1]
+            pos = end_br + 1
+        else:
+            m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", txt[pos:])
+            if not m:
+                # Skip unrecognized token to guarantee progress
+                pos += 1
+                continue
+            field_name = m.group(0)
+            pos += len(field_name)
+
+        pos = _skip_ws_and_comments(pos)
+        if pos < n and txt[pos] == ":":
+            pos += 1
+            pos = _skip_ws_and_comments(pos)
+        if pos >= n:
+            break
+
+        val_start = pos
+        if txt[pos] in ('"', "'"):
+            while pos < n and txt[pos] in ('"', "'"):
+                pos = _scan_quoted(pos)
+                nxt = _skip_ws_and_comments(pos)
+                if nxt < n and txt[nxt] in ('"', "'"):
+                    pos = nxt
+                else:
+                    break
+            val_end = pos
+        elif txt[pos] in ("{", "<"):
+            pos = _scan_block(pos)
+            val_end = pos
+        elif txt[pos] == "[":
+            # Repeated list literal [...]
+            depth = 0
+            while pos < n:
+                ch = txt[pos]
+                if ch in ('"', "'"):
+                    pos = _scan_quoted(pos)
+                    continue
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0:
+                        pos += 1
+                        break
+                pos += 1
+            val_end = pos
+        else:
+            while pos < n and txt[pos] not in " \t\r\n,;#":
+                pos += 1
+            val_end = pos
+
+        raw_val = txt[val_start:val_end]
+        full_entry = txt[entry_start:val_end].strip()
+        entries.append((field_name, raw_val, full_entry))
+
+    return entries
+
+
+def _extract_pbtxt_quoted_str(raw_val: str) -> Optional[str]:
+    """Decode one or more adjacent quoted prototext string literals."""
+    parts: List[str] = []
+    i = 0
+    n = len(raw_val)
+    while i < n:
+        while i < n and raw_val[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            break
+        quote = raw_val[i]
+        if quote not in ('"', "'"):
+            return None
+        i += 1
+        start = i
+        while i < n:
+            if raw_val[i] == "\\" and i + 1 < n:
+                i += 2
+            elif raw_val[i] == quote:
+                break
+            else:
+                i += 1
+        if i >= n or raw_val[i] != quote:
+            return None
+        parts.append(_unescape_pbtxt_string(raw_val[start:i]))
+        i += 1
+    return "".join(parts) if parts else ""
+
+
 def read_title_from_pbtxt(pbtxt_path: Path) -> Optional[str]:
+    meta = read_pbtxt_metadata(pbtxt_path)
+    title = meta.get("title")
+    return title if isinstance(title, str) else None
+
+
+def read_pbtxt_metadata(pbtxt_path: Path) -> Dict[str, Any]:
+    """Parse known fields from single-line or multi-line `.pbtxt` without losing unknown ones."""
+    info: Dict[str, Any] = {}
     if not pbtxt_path.exists():
-        return None
+        return info
     try:
         txt = pbtxt_path.read_text(encoding="utf-8")
     except Exception:
-        return None
-    import re
+        return info
 
-    m = re.search(r'title\s*:\s*"((?:\\.|[^"\\])*)"', txt)
-    if not m:
-        return None
-    raw = m.group(1)
-    return raw.replace('\\"', '"').replace("\\\\", "\\")
+    tags: List[str] = []
+    for field, raw_val, _full in _scan_pbtxt_entries(txt):
+        if field == "title":
+            s = _extract_pbtxt_quoted_str(raw_val)
+            if s is not None:
+                info["title"] = s
+        elif field in ("archived", "pinned", "starred", "marked_as_unread"):
+            low = raw_val.strip().lower()
+            if low in ("true", "1"):
+                info[field] = True
+            elif low in ("false", "0"):
+                info[field] = False
+        elif field == "conversation_group_id":
+            s = _extract_pbtxt_quoted_str(raw_val)
+            if s is not None:
+                info["conversationGroupId"] = s
+        elif field == "tags":
+            s = _extract_pbtxt_quoted_str(raw_val)
+            if s:
+                tags.append(s)
+        elif field in ("last_user_view_time", "inbox_resolved_at"):
+            sec_m = re.search(r"\bseconds\s*:\s*(\d+)", raw_val)
+            if sec_m:
+                key = "last_user_view_time_sec" if field == "last_user_view_time" else "inbox_resolved_at_sec"
+                info[key] = int(sec_m.group(1))
+
+    if tags:
+        info["tags"] = list(dict.fromkeys(tags))
+    return info
+
+
+def patch_pbtxt_file(
+    pbtxt_path: Path,
+    *,
+    title: Optional[str] = None,
+    last_user_view_sec: Optional[int] = None,
+    clear_marked_as_unread: bool = False,
+    inbox_resolved_sec: Optional[int] = None,
+    archived: Optional[bool] = None,
+    add_tags: Optional[List[str]] = None,
+) -> None:
+    """Update selected fields in a single-line or multi-line `.pbtxt` file while preserving all others."""
+    txt = ""
+    if pbtxt_path.exists():
+        try:
+            txt = pbtxt_path.read_text(encoding="utf-8")
+        except Exception:
+            txt = ""
+
+    entries = _scan_pbtxt_entries(txt)
+    existing_tags: List[str] = []
+    if add_tags:
+        for field, raw_val, _full in entries:
+            if field == "tags":
+                s = _extract_pbtxt_quoted_str(raw_val)
+                if s:
+                    existing_tags.append(s)
+
+    drop_fields: Set[str] = set()
+    if title is not None:
+        drop_fields.add("title")
+    if last_user_view_sec is not None:
+        drop_fields.add("last_user_view_time")
+    if clear_marked_as_unread:
+        drop_fields.add("marked_as_unread")
+    if inbox_resolved_sec is not None:
+        drop_fields.add("inbox_resolved_at")
+    if archived is not None:
+        drop_fields.add("archived")
+    if add_tags:
+        drop_fields.add("tags")
+
+    kept_lines: List[str] = [full for field, _raw_val, full in entries if field not in drop_fields]
+
+    if title is not None:
+        kept_lines.insert(0, f'title:"{escape_pbtxt_string(title)}"')
+    if archived is True:
+        kept_lines.append("archived:true")
+    if add_tags:
+        merged_tags = list(dict.fromkeys(existing_tags + [t for t in add_tags if t]))
+        for tag in merged_tags:
+            kept_lines.append(f'tags:"{escape_pbtxt_string(tag)}"')
+    if last_user_view_sec is not None:
+        kept_lines.append(f"last_user_view_time:{{seconds:{int(last_user_view_sec)} nanos:0}}")
+    if inbox_resolved_sec is not None:
+        kept_lines.append(f"inbox_resolved_at:{{seconds:{int(inbox_resolved_sec)} nanos:0}}")
+
+    content = ("\n".join(kept_lines) + "\n") if kept_lines else ""
+    _atomic_write_text(pbtxt_path, content)
 
 
 def sqlite_safe_backup(src_db: Path, dst_db: Path) -> None:
@@ -461,12 +1298,65 @@ def count_steps_readonly(db_path: Path) -> Optional[int]:
         return None
 
 
+def read_db_max_timestamp(db_path: Path) -> int:
+    """Safely read maximum protobuf timestamp (Unix seconds) across metadata & steps."""
+    if not db_path.exists():
+        return 0
+    max_sec = 0
+    try:
+        with tempfile.TemporaryDirectory(prefix="agy_ts_") as tmp:
+            snap = Path(tmp) / "conv.db"
+            shutil.copy2(db_path, snap)
+            wal = Path(str(db_path) + "-wal")
+            if wal.exists():
+                shutil.copy2(wal, Path(str(snap) + "-wal"))
+            con = sqlite3.connect(str(snap))
+            con.execute("PRAGMA query_only = ON")
+            try:
+                row = con.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
+                if row and row[0]:
+                    _, t_sec = shift_nested_timestamp_fields(
+                        bytes(row[0]), {TRAJECTORY_CREATED_AT_FIELD}, 0
+                    )
+                    if t_sec > max_sec:
+                        max_sec = t_sec
+                step_cols = {r[1] for r in con.execute("PRAGMA table_info(steps)").fetchall()}
+                has_meta = "metadata" in step_cols
+                has_payload = "step_payload" in step_cols
+                if has_meta or has_payload:
+                    sel = [
+                        "metadata" if has_meta else "NULL",
+                        "step_payload" if has_payload else "NULL",
+                    ]
+                    for meta_blob, payload_blob in con.execute(f"SELECT {sel[0]}, {sel[1]} FROM steps"):
+                        if meta_blob:
+                            _, m_sec = shift_nested_timestamp_fields(
+                                bytes(meta_blob), STEP_METADATA_TIMESTAMP_FIELDS, 0
+                            )
+                            if m_sec > max_sec:
+                                max_sec = m_sec
+                        if payload_blob:
+                            _, p_sec = shift_step_payload_timestamps(
+                                bytes(payload_blob),
+                                STEP_METADATA_TIMESTAMP_FIELDS,
+                                0,
+                                metadata_field=STEP_PAYLOAD_METADATA_FIELD,
+                            )
+                            if p_sec > max_sec:
+                                max_sec = p_sec
+            finally:
+                con.close()
+    except Exception:
+        return max_sec
+    return max_sec
+
+
 def sync_brain_incremental(src_brain: Path, dst_brain: Path) -> int:
     """Incrementally copy new or updated files from CLI brain dir into App brain dir."""
     if not src_brain.exists():
         return 0
     copied = 0
-    for root, dirs, files in os.walk(src_brain):
+    for root, _dirs, files in os.walk(src_brain):
         rel = Path(root).relative_to(src_brain)
         dst_root = dst_brain / rel
         dst_root.mkdir(parents=True, exist_ok=True)
@@ -558,24 +1448,37 @@ def call_conversation_rpc(method: str, payload: Dict[str, Any]) -> Tuple[bool, A
         return False, None, f"err:{type(e).__name__}"
 
 
-def fetch_preserved_annotations(app_uuid: str) -> Dict[str, Any]:
-    """Read user-editable annotations from an existing App conversation before Hot-Replace."""
-    ok, data, _ = call_conversation_rpc("GetConversation", {"conversationId": app_uuid})
-    if not ok or not isinstance(data, dict):
-        return {}
-    ann = data.get("annotations")
-    if not isinstance(ann, dict):
-        return {}
+def fetch_preserved_annotations(
+    app_uuid: str, app_dir: Optional[Path] = None
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Read user-editable annotations from LS and on-disk `.pbtxt` before Hot-Replace.
+
+    Returns `(rpc_annotations, disk_pbtxt_metadata)`.
+    """
+    disk_meta: Dict[str, Any] = {}
+    if app_dir is not None:
+        disk_meta = read_pbtxt_metadata(app_dir / "annotations" / f"{app_uuid}.pbtxt")
+
     keep: Dict[str, Any] = {}
+    ok, data, _ = call_conversation_rpc("GetConversation", {"conversationId": app_uuid})
+    if ok and isinstance(data, dict):
+        ann = data.get("annotations")
+        if isinstance(ann, dict):
+            for key in ("title", "archived", "pinned", "starred", "tags", "conversationGroupId"):
+                if key in ann and ann[key] not in (None, "", []):
+                    keep[key] = ann[key]
+
+    # Supplement from disk pbtxt for any missing user-editable keys
     for key in ("title", "archived", "pinned", "starred", "tags", "conversationGroupId"):
-        if key in ann and ann[key] not in (None, "", []):
-            keep[key] = ann[key]
-    return keep
+        if key not in keep and key in disk_meta and disk_meta[key] not in (None, "", []):
+            keep[key] = disk_meta[key]
+
+    return keep, disk_meta
 
 
 def hot_reload_conversation(
     app_uuid: str,
-    title: Optional[str],
+    title: Optional[str] = None,
     extra_annotations: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
     """Notify running App LS via UpdateConversation using inherited env vars only."""
@@ -594,6 +1497,33 @@ def delete_app_conversation(app_uuid: str) -> Tuple[bool, str]:
     return ok, reason
 
 
+def _build_rpc_annotations(
+    *,
+    title: Optional[str],
+    preserved_ann: Optional[Dict[str, Any]],
+    archive_on_import: bool,
+    import_tags: Optional[List[str]],
+    is_new: bool,
+) -> Dict[str, Any]:
+    """Build the annotations payload for UpdateConversation without clobbering user state."""
+    ann: Dict[str, Any] = dict(preserved_ann or {})
+    if title and "title" not in ann:
+        ann["title"] = title
+    if is_new and archive_on_import and "archived" not in ann:
+        ann["archived"] = True
+    if import_tags:
+        existing_tags = ann.get("tags")
+        merged: List[str] = []
+        if isinstance(existing_tags, list):
+            merged.extend(str(t) for t in existing_tags if t)
+        for t in import_tags:
+            if t and t not in merged:
+                merged.append(t)
+        if merged:
+            ann["tags"] = merged
+    return ann
+
+
 def clone_or_update_conversation(
     old_uuid: str,
     src_db: Path,
@@ -607,10 +1537,20 @@ def clone_or_update_conversation(
     auto_title: bool,
     title_hint: str,
     uris: List[str],
-) -> Tuple[str, str, Optional[str], int]:
+    sort_to_bottom: bool = False,
+    sort_to_bottom_years: int = DEFAULT_SORT_TO_BOTTOM_YEARS,
+    auto_mark_read: bool = False,
+    inbox_auto_resolve: bool = False,
+    archive_on_import: bool = False,
+    import_tags: Optional[List[str]] = None,
+    preserved_disk_meta: Optional[Dict[str, Any]] = None,
+    force_title: Optional[str] = None,
+    is_new_import: bool = True,
+    extra_src_brain: Optional[Path] = None,
+) -> Tuple[str, str, Optional[str], int, int]:
     """Write or atomically update cloned conversation in App dir.
 
-    Returns (app_uuid, trajectory_id, effective_title, app_db_mtime_ns).
+    Returns `(app_uuid, trajectory_id, effective_title, app_db_mtime_ns, max_ts_sec)`.
     """
     app_uuid = existing_app_uuid or str(uuid.uuid4())
     traj_id = existing_traj_id or str(uuid.uuid4())
@@ -621,6 +1561,9 @@ def clone_or_update_conversation(
     final_db = app_convs / f"{app_uuid}.db"
 
     sqlite_safe_backup(src_db, tmp_db)
+
+    shift_seconds = (max(MIN_SORT_YEARS, int(sort_to_bottom_years)) * SECONDS_PER_YEAR) if sort_to_bottom else 0
+    max_ts_sec = 0
 
     con = sqlite3.connect(str(tmp_db))
     try:
@@ -634,12 +1577,81 @@ def clone_or_update_conversation(
             if target_project_id:
                 replacements[18] = target_project_id.encode("utf-8")
             new_blob = rewrite_length_delimited_fields(
-                row[1], replacements, insert_missing=bool(target_project_id)
+                bytes(row[1]), replacements, insert_missing=bool(target_project_id)
             )
+            new_blob, traj_ts = shift_nested_timestamp_fields(
+                new_blob,
+                {TRAJECTORY_CREATED_AT_FIELD},
+                shift_seconds,
+                min_epoch=MIN_TIMESTAMP_EPOCH,
+            )
+            if traj_ts > max_ts_sec:
+                max_ts_sec = traj_ts
             con.execute(
                 "UPDATE trajectory_metadata_blob SET data = ? WHERE id = ?",
                 (new_blob, row[0]),
             )
+
+        # Inspect or shift step timestamps in both `steps.metadata` and `steps.step_payload` (field 5)
+        step_cols = {r[1] for r in con.execute("PRAGMA table_info(steps)").fetchall()}
+        has_meta = "metadata" in step_cols
+        has_payload = "step_payload" in step_cols
+        if has_meta or has_payload:
+            sel_meta = "metadata" if has_meta else "NULL"
+            sel_payload = "step_payload" if has_payload else "NULL"
+            pending_updates: List[Tuple[Any, ...]] = []
+            for rowid, meta_blob, payload_blob in con.execute(
+                f"SELECT rowid, {sel_meta}, {sel_payload} FROM steps"
+            ):
+                new_meta = meta_blob
+                new_payload = payload_blob
+                changed = False
+                if meta_blob:
+                    m_bytes = bytes(meta_blob)
+                    shifted_m, m_sec = shift_nested_timestamp_fields(
+                        m_bytes,
+                        STEP_METADATA_TIMESTAMP_FIELDS,
+                        shift_seconds,
+                        min_epoch=MIN_TIMESTAMP_EPOCH,
+                    )
+                    if m_sec > max_ts_sec:
+                        max_ts_sec = m_sec
+                    if shift_seconds > 0 and shifted_m != m_bytes:
+                        new_meta = shifted_m
+                        changed = True
+                if payload_blob:
+                    p_bytes = bytes(payload_blob)
+                    shifted_p, p_sec = shift_step_payload_timestamps(
+                        p_bytes,
+                        STEP_METADATA_TIMESTAMP_FIELDS,
+                        shift_seconds,
+                        metadata_field=STEP_PAYLOAD_METADATA_FIELD,
+                        min_epoch=MIN_TIMESTAMP_EPOCH,
+                    )
+                    if p_sec > max_ts_sec:
+                        max_ts_sec = p_sec
+                    if shift_seconds > 0 and shifted_p != p_bytes:
+                        new_payload = shifted_p
+                        changed = True
+                if changed:
+                    if has_meta and has_payload:
+                        pending_updates.append((new_meta, new_payload, rowid))
+                    elif has_meta:
+                        pending_updates.append((new_meta, rowid))
+                    elif has_payload:
+                        pending_updates.append((new_payload, rowid))
+
+            if pending_updates:
+                if has_meta and has_payload:
+                    con.executemany(
+                        "UPDATE steps SET metadata = ?, step_payload = ? WHERE rowid = ?",
+                        pending_updates,
+                    )
+                elif has_meta:
+                    con.executemany("UPDATE steps SET metadata = ? WHERE rowid = ?", pending_updates)
+                elif has_payload:
+                    con.executemany("UPDATE steps SET step_payload = ? WHERE rowid = ?", pending_updates)
+
         con.commit()
     finally:
         con.close()
@@ -653,40 +1665,444 @@ def clone_or_update_conversation(
 
     if copy_brain:
         sync_brain_incremental(cli_dir / "brain" / old_uuid, app_dir / "brain" / app_uuid)
+    if extra_src_brain and extra_src_brain.exists() and extra_src_brain != (app_dir / "brain" / app_uuid):
+        sync_brain_incremental(extra_src_brain, app_dir / "brain" / app_uuid)
 
     src_ann = cli_dir / "annotations" / f"{old_uuid}.pbtxt"
     app_ann_dir = app_dir / "annotations"
     app_ann_dir.mkdir(parents=True, exist_ok=True)
     dst_ann = app_ann_dir / f"{app_uuid}.pbtxt"
-    effective_title = compose_title(src_ann, title_hint, uris, auto_title)
 
-    # Preserve existing App annotation if user already renamed it inside App
-    existing_app_title = read_title_from_pbtxt(dst_ann)
-    if existing_app_title:
-        effective_title = existing_app_title
-    elif effective_title:
-        escaped = escape_pbtxt_string(effective_title)
-        dst_ann.write_text(f'title:"{escaped}"\n', encoding="utf-8")
-    elif src_ann.exists() and not dst_ann.exists():
+    dst_existed = dst_ann.exists()
+    if src_ann.exists() and not dst_existed:
         shutil.copy2(src_ann, dst_ann)
 
-    return app_uuid, traj_id, effective_title, app_mtime_ns
+    effective_title = compose_title(src_ann, title_hint, uris, auto_title)
+    existing_app_title = read_title_from_pbtxt(dst_ann) if (not is_new_import and dst_existed) else None
+    if force_title:
+        effective_title = force_title
+    elif existing_app_title:
+        effective_title = existing_app_title
+
+    now_sec = int(time.time())
+    view_sec: Optional[int] = None
+    clear_unread = False
+    if auto_mark_read:
+        view_sec = max(max_ts_sec + 60, now_sec)
+        clear_unread = True
+    elif preserved_disk_meta and preserved_disk_meta.get("last_user_view_time_sec"):
+        view_sec = int(preserved_disk_meta["last_user_view_time_sec"])
+
+    resolved_sec: Optional[int] = None
+    if inbox_auto_resolve:
+        resolved_sec = max(max_ts_sec + 60, now_sec)
+    elif preserved_disk_meta and preserved_disk_meta.get("inbox_resolved_at_sec"):
+        resolved_sec = int(preserved_disk_meta["inbox_resolved_at_sec"])
+
+    want_archived: Optional[bool] = None
+    if preserved_disk_meta and "archived" in preserved_disk_meta:
+        want_archived = bool(preserved_disk_meta["archived"])
+    elif is_new_import and archive_on_import:
+        want_archived = True
+
+    if any(
+        x is not None
+        for x in (effective_title, view_sec, resolved_sec, want_archived)
+    ) or clear_unread or bool(import_tags):
+        patch_pbtxt_file(
+            dst_ann,
+            title=effective_title,
+            last_user_view_sec=view_sec,
+            clear_marked_as_unread=clear_unread,
+            inbox_resolved_sec=resolved_sec,
+            archived=want_archived,
+            add_tags=import_tags or None,
+        )
+
+    return app_uuid, traj_id, effective_title, app_mtime_ns, max_ts_sec
 
 
 def load_import_map(map_path: Path) -> Dict[str, dict]:
     if not map_path.exists():
         return {}
     try:
-        return json.loads(map_path.read_text(encoding="utf-8"))
+        data = json.loads(map_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
 def save_import_map(map_path: Path, import_map: Dict[str, dict]) -> None:
-    map_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_map = map_path.with_suffix(".json.tmp")
-    tmp_map.write_text(json.dumps(import_map, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp_map.replace(map_path)
+    _atomic_write_json(map_path, import_map)
+
+
+def run_batch_action(
+    *,
+    action: str,
+    gemini_dir: Path,
+    cfg: Dict[str, Any],
+    params: Optional[Dict[str, Any]] = None,
+    hot_reload: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Execute a one-click batch management action over previously imported conversations.
+
+    Supported actions:
+    - `hide_imported`: set `archived=True` for all non-deleted imported conversations.
+    - `show_imported`: set `archived=False` for all non-deleted imported conversations.
+    - `mark_imported_read`: mark all non-deleted imported conversations as read in place.
+    - `apply_sort_to_bottom`: Hot-Replace imported conversations to apply `sort_to_bottom`
+      (or restore original timestamps when `sort_to_bottom=False`).
+    - `restore_timestamps`: alias for `apply_sort_to_bottom` with `sort_to_bottom=False`.
+    - `apply_existing`: reconcile existing imported conversations with current settings
+      (sort_to_bottom, project_routing, auto_mark_read, inbox_auto_resolve, archive_on_import).
+    """
+    params = dict(params or {})
+    app_dir = gemini_dir / "antigravity"
+    cli_dir = gemini_dir / "antigravity-cli"
+    map_path = app_dir / IMPORT_MAP_FILENAME
+    use_hot_reload = cfg["hot_reload"] if hot_reload is None else bool(hot_reload)
+    ls_available = use_hot_reload and has_inherited_ls_env()
+
+    raw_ids = params.get("ids")
+    wanted_ids: Optional[Set[str]] = set(raw_ids) if isinstance(raw_ids, list) and raw_ids else None
+
+    stats: Dict[str, int] = {
+        "processed": 0,
+        "updated": 0,
+        "hot_reloaded": 0,
+        "hot_replaced": 0,
+        "skipped_unchanged": 0,
+        "skipped_deleted": 0,
+        "skipped_diverged": 0,
+        "skipped_missing_source": 0,
+        "errors": 0,
+    }
+
+    import_map = load_import_map(map_path)
+    if not import_map:
+        return {
+            "status": "ok",
+            "message": f"Action '{action}' completed: no imported conversations found.",
+            "stats": stats,
+        }
+
+    proj_list: Optional[List[Tuple[str, str, str]]] = None
+    previews: Optional[Dict[str, Tuple[str, str]]] = None
+
+    def ensure_lookups() -> Tuple[List[Tuple[str, str, str]], Dict[str, Tuple[str, str]]]:
+        nonlocal proj_list, previews
+        if proj_list is None:
+            proj_list = load_app_projects(gemini_dir / "config" / "projects")
+        if previews is None:
+            previews = load_cli_previews(cli_dir / "conversation_summaries.db")
+        return proj_list, previews
+
+    if action == "restore_timestamps":
+        action_norm = "apply_sort_to_bottom"
+        params["sort_to_bottom"] = False
+    else:
+        action_norm = action
+
+    if action_norm not in (
+        "hide_imported",
+        "show_imported",
+        "mark_imported_read",
+        "apply_sort_to_bottom",
+        "apply_existing",
+    ):
+        return {
+            "status": "error",
+            "message": f"Unsupported action: {action}",
+            "stats": stats,
+        }
+
+    for old_uuid, rec in list(import_map.items()):
+        if wanted_ids is not None and old_uuid not in wanted_ids:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        app_uuid = rec.get("app_uuid") or ""
+        if not app_uuid:
+            continue
+        app_db = app_dir / "conversations" / f"{app_uuid}.db"
+        if not app_db.exists():
+            stats["skipped_deleted"] += 1
+            continue
+
+        stats["processed"] += 1
+        dst_ann = app_dir / "annotations" / f"{app_uuid}.pbtxt"
+
+        try:
+            if action_norm in ("hide_imported", "show_imported"):
+                target_archived = action_norm == "hide_imported"
+                patch_pbtxt_file(dst_ann, archived=target_archived)
+                if ls_available:
+                    ok, _, _ = call_conversation_rpc(
+                        "UpdateConversation",
+                        {"conversationId": app_uuid, "annotations": {"archived": target_archived}},
+                    )
+                    if ok:
+                        stats["hot_reloaded"] += 1
+                rec["archived"] = target_archived
+                rec["updated_at"] = _now_utc_iso()
+                save_import_map(map_path, import_map)
+                stats["updated"] += 1
+
+            elif action_norm == "mark_imported_read":
+                max_ts = read_db_max_timestamp(app_db)
+                view_sec = max(max_ts + 60, int(time.time()))
+                want_inbox_resolve = bool(params.get("inbox_auto_resolve", cfg["inbox_auto_resolve"]))
+                patch_pbtxt_file(
+                    dst_ann,
+                    last_user_view_sec=view_sec,
+                    clear_marked_as_unread=True,
+                    inbox_resolved_sec=view_sec if want_inbox_resolve else None,
+                )
+                if ls_available:
+                    ok, _, _ = call_conversation_rpc(
+                        "UpdateConversation",
+                        {"conversationId": app_uuid, "annotations": {}},
+                    )
+                    if ok:
+                        stats["hot_reloaded"] += 1
+                rec["auto_marked_read"] = True
+                if want_inbox_resolve:
+                    rec["inbox_resolved"] = True
+                rec["updated_at"] = _now_utc_iso()
+                save_import_map(map_path, import_map)
+                stats["updated"] += 1
+
+            elif action_norm in ("apply_sort_to_bottom", "apply_existing"):
+                want_bottom = bool(params.get("sort_to_bottom", cfg["sort_to_bottom"]))
+                want_years = max(
+                    MIN_SORT_YEARS,
+                    min(MAX_SORT_YEARS, int(params.get("sort_to_bottom_years", cfg["sort_to_bottom_years"]))),
+                )
+                cur_bottom = bool(rec.get("sort_to_bottom", False))
+                cur_years = int(rec.get("sort_to_bottom_years", DEFAULT_SORT_TO_BOTTOM_YEARS))
+                need_ts_change = (cur_bottom != want_bottom) or (want_bottom and cur_years != want_years)
+
+                src_db = cli_dir / "conversations" / f"{old_uuid}.db"
+                need_proj_change = False
+                new_target_proj = rec.get("target_project_id")
+                uris: List[str] = []
+                orig_proj = rec.get("orig_project_id")
+                steps = int(rec.get("steps") or 0)
+
+                if action_norm == "apply_existing" and src_db.exists():
+                    plist, _ = ensure_lookups()
+                    try:
+                        steps_now, orig_proj_now, uris, _mode, _tid = inspect_conv_db(src_db)
+                        orig_proj = orig_proj_now
+                        steps = max(steps, steps_now)
+                    except Exception:
+                        pass
+                    resolved_proj, _, _ = resolve_target_project(
+                        orig_proj=orig_proj,
+                        uris=uris,
+                        proj_list=plist,
+                        project_routing=cfg["project_routing"],
+                        dedicated_project_id=cfg["dedicated_project_id"],
+                        fallback_unmatched_to_standalone=cfg["fallback_unmatched_to_standalone"],
+                        prefer_existing=False,
+                    )
+                    if resolved_proj != rec.get("target_project_id"):
+                        need_proj_change = True
+                        new_target_proj = resolved_proj
+
+                need_db_rewrite = need_ts_change or need_proj_change
+
+                if need_db_rewrite:
+                    if not src_db.exists():
+                        stats["skipped_missing_source"] += 1
+                        continue
+
+                    # App-side divergence guard: never replace if user extended or opened in App
+                    prev_steps = int(rec.get("steps") or 0)
+                    if is_conversation_locked(app_dir / "presence", app_uuid):
+                        stats["skipped_diverged"] += 1
+                        continue
+                    app_steps = count_steps_readonly(app_db)
+                    if app_steps is not None and app_steps > prev_steps:
+                        stats["skipped_diverged"] += 1
+                        continue
+
+                    # Refresh CLI metadata & source stats
+                    plist, preview_map = ensure_lookups()
+                    src_stat = src_db.stat()
+                    steps_now, orig_proj_now, uris_now, _mode, _tid = inspect_conv_db(src_db)
+                    if not uris:
+                        uris = uris_now
+                    title_raw, preview_raw = preview_map.get(old_uuid, ("", ""))
+                    title_hint = title_raw or preview_raw
+
+                    preserved_rpc, preserved_disk = fetch_preserved_annotations(app_uuid, app_dir)
+                    # Hot-Replace with a fresh UUID when LS is running so frontend merges do not keep older higher timestamps
+                    use_hot_replace = ls_available
+                    old_brain_dir = app_dir / "brain" / app_uuid
+
+                    new_app_uuid, new_traj_id, eff_title, app_mtime_ns, _max_ts = clone_or_update_conversation(
+                        old_uuid,
+                        src_db,
+                        app_dir,
+                        cli_dir,
+                        new_target_proj if new_target_proj != orig_proj_now else None,
+                        existing_app_uuid=None if use_hot_replace else app_uuid,
+                        existing_traj_id=None if use_hot_replace else rec.get("trajectory_id"),
+                        copy_brain=cfg["copy_brain"],
+                        auto_title=cfg["auto_title"],
+                        title_hint=title_hint,
+                        uris=uris,
+                        sort_to_bottom=want_bottom,
+                        sort_to_bottom_years=want_years,
+                        auto_mark_read=bool(
+                            cfg["auto_mark_read"] if action_norm == "apply_existing" else False
+                        ),
+                        inbox_auto_resolve=bool(
+                            cfg["inbox_auto_resolve"] if action_norm == "apply_existing" else False
+                        ),
+                        archive_on_import=False,
+                        import_tags=cfg["import_tags"] or None,
+                        preserved_disk_meta=preserved_disk,
+                        force_title=preserved_rpc.get("title") or rec.get("title") or None,
+                        is_new_import=False,
+                        extra_src_brain=old_brain_dir if use_hot_replace else None,
+                    )
+
+                    # Sync archive state if apply_existing explicitly requested it
+                    if action_norm == "apply_existing" and params.get("sync_archive"):
+                        want_arch = bool(cfg["archive_on_import"])
+                        preserved_rpc["archived"] = want_arch
+                        patch_pbtxt_file(app_dir / "annotations" / f"{new_app_uuid}.pbtxt", archived=want_arch)
+
+                    rpc_ann = _build_rpc_annotations(
+                        title=eff_title,
+                        preserved_ann=preserved_rpc,
+                        archive_on_import=False,
+                        import_tags=cfg["import_tags"] or None,
+                        is_new=False,
+                    )
+
+                    hot_replace_ok = False
+                    if ls_available:
+                        ok, _ = hot_reload_conversation(new_app_uuid, eff_title, rpc_ann)
+                        if ok:
+                            stats["hot_reloaded"] += 1
+                            hot_replace_ok = use_hot_replace
+                    if hot_replace_ok and new_app_uuid != app_uuid:
+                        delete_app_conversation(app_uuid)
+                        if old_brain_dir.exists():
+                            shutil.rmtree(old_brain_dir, ignore_errors=True)
+                        stats["hot_replaced"] += 1
+                    elif use_hot_replace and not hot_replace_ok and new_app_uuid != app_uuid:
+                        # Clean up newly staged orphan if LS hot reload failed, keep old intact
+                        for p in (
+                            app_dir / "conversations" / f"{new_app_uuid}.db",
+                            app_dir / "annotations" / f"{new_app_uuid}.pbtxt",
+                        ):
+                            if p.exists():
+                                p.unlink()
+                        new_brain_dir = app_dir / "brain" / new_app_uuid
+                        if new_brain_dir.exists():
+                            shutil.rmtree(new_brain_dir, ignore_errors=True)
+                        stats["errors"] += 1
+                        continue
+
+                    rec["app_uuid"] = new_app_uuid
+                    rec["trajectory_id"] = new_traj_id
+                    rec["steps"] = steps_now
+                    rec["source_mtime_ns"] = src_stat.st_mtime_ns
+                    rec["source_size"] = src_stat.st_size
+                    rec["app_mtime_ns"] = app_mtime_ns
+                    rec["orig_project_id"] = orig_proj_now
+                    rec["target_project_id"] = new_target_proj
+                    rec["title"] = eff_title or rec.get("title", "")
+                    rec["sort_to_bottom"] = want_bottom
+                    rec["sort_to_bottom_years"] = want_years if want_bottom else 0
+                    if action_norm == "apply_existing" and cfg["auto_mark_read"]:
+                        rec["auto_marked_read"] = True
+                    if action_norm == "apply_existing" and cfg["inbox_auto_resolve"]:
+                        rec["inbox_resolved"] = True
+                    if "archived" in preserved_rpc:
+                        rec["archived"] = bool(preserved_rpc["archived"])
+                    rec["updated_at"] = _now_utc_iso()
+                    save_import_map(map_path, import_map)
+                    stats["updated"] += 1
+                elif action_norm == "apply_existing":
+                    # Only annotation-level updates needed (auto_mark_read / inbox_auto_resolve / archive)
+                    ann_changed = False
+                    rpc_patch: Dict[str, Any] = {}
+                    disk_meta = read_pbtxt_metadata(dst_ann)
+                    max_ts = read_db_max_timestamp(app_db)
+                    now_sec = int(time.time())
+                    view_sec: Optional[int] = None
+                    clear_unread = False
+                    resolved_sec: Optional[int] = None
+                    want_arch: Optional[bool] = None
+
+                    if cfg["auto_mark_read"]:
+                        cur_view = int(disk_meta.get("last_user_view_time_sec") or 0)
+                        if disk_meta.get("marked_as_unread") or cur_view < max_ts:
+                            view_sec = max(max_ts + 60, now_sec)
+                            clear_unread = True
+                            ann_changed = True
+                    if cfg["inbox_auto_resolve"]:
+                        cur_res = int(disk_meta.get("inbox_resolved_at_sec") or 0)
+                        if cur_res < max_ts:
+                            resolved_sec = max(max_ts + 60, now_sec)
+                            ann_changed = True
+                    if params.get("sync_archive"):
+                        desired_arch = bool(cfg["archive_on_import"])
+                        if bool(disk_meta.get("archived", False)) != desired_arch:
+                            want_arch = desired_arch
+                            rpc_patch["archived"] = desired_arch
+                            ann_changed = True
+
+                    if not ann_changed:
+                        stats["skipped_unchanged"] += 1
+                        continue
+
+                    patch_pbtxt_file(
+                        dst_ann,
+                        last_user_view_sec=view_sec,
+                        clear_marked_as_unread=clear_unread,
+                        inbox_resolved_sec=resolved_sec,
+                        archived=want_arch,
+                    )
+                    if ls_available:
+                        ok, _, _ = call_conversation_rpc(
+                            "UpdateConversation",
+                            {"conversationId": app_uuid, "annotations": rpc_patch},
+                        )
+                        if ok:
+                            stats["hot_reloaded"] += 1
+                    if view_sec is not None:
+                        rec["auto_marked_read"] = True
+                    if resolved_sec is not None:
+                        rec["inbox_resolved"] = True
+                    if want_arch is not None:
+                        rec["archived"] = want_arch
+                    rec["updated_at"] = _now_utc_iso()
+                    save_import_map(map_path, import_map)
+                    stats["updated"] += 1
+                else:
+                    stats["skipped_unchanged"] += 1
+        except Exception as e:
+            stats["errors"] += 1
+            print(f"[WARN] Batch action '{action}' failed for {old_uuid[:8]}..: {e}", flush=True)
+
+    msg = (
+        f"Action '{action}' done: updated={stats['updated']}, "
+        f"hot_reloaded={stats['hot_reloaded']}, hot_replaced={stats['hot_replaced']}, "
+        f"unchanged={stats['skipped_unchanged']}, deleted={stats['skipped_deleted']}, "
+        f"diverged={stats['skipped_diverged']}, errors={stats['errors']}"
+    )
+    print(f"[ACTION] {msg}", flush=True)
+    return {
+        "status": "ok" if stats["errors"] == 0 else "error",
+        "message": msg,
+        "stats": stats,
+    }
 
 
 def run_sync_pass(
@@ -694,21 +2110,52 @@ def run_sync_pass(
     gemini_dir: Path,
     do_apply: bool,
     wanted_ids: Optional[Set[str]],
-    min_steps: int,
-    limit: int,
-    keep_project: bool,
-    copy_brain: bool,
-    auto_title: bool,
-    include_active: bool,
-    reimport_deleted: bool,
-    hot_reload: bool,
+    min_steps: int = 1,
+    limit: int = 0,
+    keep_project: bool = False,
+    copy_brain: bool = True,
+    auto_title: bool = True,
+    include_active: bool = False,
+    reimport_deleted: bool = False,
+    hot_reload: bool = False,
     quiet_noop: bool = False,
-    pending_hot_reload: Optional[Dict[str, Optional[str]]] = None,
+    pending_hot_reload: Optional[Dict[str, Any]] = None,
+    config: Optional[Dict[str, Any]] = None,
+    ignore_disabled: bool = False,
 ) -> Dict[str, int]:
     app_dir = gemini_dir / "antigravity"
     cli_dir = gemini_dir / "antigravity-cli"
     cli_convs = cli_dir / "conversations"
-    map_path = app_dir / "cli_import_map.json"
+    map_path = app_dir / IMPORT_MAP_FILENAME
+
+    # Build effective configuration (supports both new `config` dict and legacy kwargs)
+    if config is not None:
+        cfg = copy.deepcopy(config)
+    else:
+        cfg = default_config()
+        cfg["copy_brain"] = copy_brain
+        cfg["auto_title"] = auto_title
+        cfg["include_active"] = include_active
+        cfg["reimport_deleted"] = reimport_deleted
+        cfg["hot_reload"] = hot_reload
+        cfg["project_routing"] = "keep" if keep_project else "match"
+        cfg["filters"]["min_steps"] = min_steps
+
+    eff_copy_brain = bool(cfg["copy_brain"])
+    eff_auto_title = bool(cfg["auto_title"])
+    eff_include_active = bool(cfg["include_active"])
+    eff_reimport_deleted = bool(cfg["reimport_deleted"])
+    eff_hot_reload = bool(cfg["hot_reload"])
+    eff_auto_mark_read = bool(cfg["auto_mark_read"])
+    eff_inbox_auto_resolve = bool(cfg["inbox_auto_resolve"])
+    eff_sort_to_bottom = bool(cfg["sort_to_bottom"])
+    eff_sort_years = int(cfg["sort_to_bottom_years"])
+    eff_archive_on_import = bool(cfg["archive_on_import"])
+    eff_import_tags = list(cfg.get("import_tags") or [])
+    eff_routing = str(cfg.get("project_routing") or "match")
+    eff_dedicated_proj = str(cfg.get("dedicated_project_id") or "")
+    eff_fallback_standalone = bool(cfg.get("fallback_unmatched_to_standalone", True))
+    filters_cfg = cfg["filters"]
 
     stats = {
         "created": 0,
@@ -720,8 +2167,14 @@ def run_sync_pass(
         "skipped_diverged": 0,
         "skipped_active": 0,
         "skipped_min_steps": 0,
+        "skipped_filtered": 0,
         "errors": 0,
     }
+
+    if not cfg.get("enabled", True) and not ignore_disabled:
+        if not quiet_noop:
+            print("[PAUSED] Sync is disabled in configuration (enabled=false).", flush=True)
+        return stats
 
     if not cli_convs.exists():
         return stats
@@ -730,9 +2183,13 @@ def run_sync_pass(
     map_dirty = False
 
     # Retry any pending hot-reloads from previous ticks (e.g. App LS still warming up)
-    if do_apply and hot_reload and pending_hot_reload:
+    if do_apply and eff_hot_reload and pending_hot_reload:
         for aid in list(pending_hot_reload.keys()):
-            ok, _ = hot_reload_conversation(aid, pending_hot_reload[aid])
+            val = pending_hot_reload[aid]
+            if isinstance(val, dict):
+                ok, _ = hot_reload_conversation(aid, None, val)
+            else:
+                ok, _ = hot_reload_conversation(aid, val)
             if ok:
                 stats["hot_reloaded"] += 1
                 del pending_hot_reload[aid]
@@ -750,15 +2207,20 @@ def run_sync_pass(
     db_entries.sort(key=lambda x: x[1], reverse=True)
 
     projects: Optional[List[Tuple[str, str, str]]] = None
+    project_names: Optional[Dict[str, str]] = None
     previews: Optional[Dict[str, Tuple[str, str]]] = None
 
-    def ensure_lookups() -> Tuple[List[Tuple[str, str, str]], Dict[str, Tuple[str, str]]]:
-        nonlocal projects, previews
+    def ensure_lookups() -> Tuple[
+        List[Tuple[str, str, str]], Dict[str, str], Dict[str, Tuple[str, str]]
+    ]:
+        nonlocal projects, project_names, previews
         if projects is None:
-            projects = [] if keep_project else load_app_projects(gemini_dir / "config/projects")
+            projects = [] if eff_routing == "keep" else load_app_projects(gemini_dir / "config" / "projects")
+        if project_names is None:
+            project_names = load_project_name_map(gemini_dir / "config" / "projects")
         if previews is None:
             previews = load_cli_previews(cli_dir / "conversation_summaries.db")
-        return projects, previews
+        return projects, project_names, previews
 
     processed = 0
     for db_path, src_mtime_ns, src_size in db_entries:
@@ -775,7 +2237,7 @@ def run_sync_pass(
 
             # Respect user deleting the synced clone inside the App
             if app_uuid and not app_db.exists():
-                if not reimport_deleted:
+                if not eff_reimport_deleted:
                     stats["skipped_deleted"] += 1
                     continue
                 existing = None
@@ -789,7 +2251,7 @@ def run_sync_pass(
 
         # Check CLI active lock / WAL before touching SQLite
         has_wal = Path(str(db_path) + "-wal").exists()
-        if not include_active and (has_wal or is_conversation_locked(cli_dir / "presence", old_uuid)):
+        if not eff_include_active and (has_wal or is_conversation_locked(cli_dir / "presence", old_uuid)):
             stats["skipped_active"] += 1
             continue
 
@@ -800,13 +2262,22 @@ def run_sync_pass(
             print(f"[WARN] Failed reading {old_uuid[:8]}..: {e}", flush=True)
             continue
 
-        if steps < min_steps:
+        min_steps_val = int(filters_cfg.get("min_steps", 1))
+        if steps < min_steps_val:
             stats["skipped_min_steps"] += 1
+            continue
+
+        # Fast-path mode filter before loading summary DB / project lookups
+        if filters_cfg.get("exclude_non_interactive") and mode == INTERACTION_MODE_NON_INTERACTIVE:
+            stats["skipped_filtered"] += 1
+            continue
+        allowed_modes = filters_cfg.get("interaction_modes") or []
+        if allowed_modes and (mode is None or mode not in allowed_modes):
+            stats["skipped_filtered"] += 1
             continue
 
         if is_update and existing:
             prev_steps = int(existing.get("steps") or 0)
-            # Backfill stat metadata for legacy v1 map entries without re-cloning if steps didn't grow
             if steps <= prev_steps:
                 if do_apply and (
                     existing.get("source_mtime_ns") != src_mtime_ns
@@ -829,62 +2300,99 @@ def run_sync_pass(
                 stats["skipped_diverged"] += 1
                 continue
 
-        proj_list, preview_map = ensure_lookups()
+        proj_list, proj_name_map, preview_map = ensure_lookups()
 
-        target_proj = orig_proj
-        matched_label = orig_proj or "(none)"
-        if is_update and existing and existing.get("target_project_id"):
-            target_proj = existing["target_project_id"]
-            matched_label = f"kept:{target_proj[:8]}.."
-        elif not keep_project and orig_proj in (None, "", "default-cli-project"):
-            matched = match_project_for_uris(uris, proj_list)
-            if matched:
-                target_proj = matched[0]
-                matched_label = f"mapped:{matched[0][:8]}.."
-                stats["remapped"] += 1
+        target_proj, matched_label, was_remapped = resolve_target_project(
+            orig_proj=orig_proj,
+            uris=uris,
+            proj_list=proj_list,
+            project_routing=eff_routing,
+            dedicated_project_id=eff_dedicated_proj,
+            fallback_unmatched_to_standalone=eff_fallback_standalone,
+            existing_target_project_id=(existing.get("target_project_id") if (is_update and existing) else None),
+            prefer_existing=bool(is_update and existing),
+        )
 
         title, preview = preview_map.get(old_uuid, ("", ""))
         title_hint = title or preview
+        src_ann = cli_dir / "annotations" / f"{old_uuid}.pbtxt"
+        candidate_title = compose_title(src_ann, title_hint, uris, eff_auto_title) or ""
+
+        filter_reason = evaluate_filters(
+            filters_cfg=filters_cfg,
+            steps=steps,
+            interaction_mode=mode,
+            uris=uris,
+            orig_proj=orig_proj,
+            target_proj=target_proj,
+            project_names=proj_name_map,
+            title_candidates=(title, preview, candidate_title),
+        )
+        if filter_reason is not None:
+            if filter_reason == "min_steps":
+                stats["skipped_min_steps"] += 1
+            else:
+                stats["skipped_filtered"] += 1
+            continue
+
+        if was_remapped:
+            stats["remapped"] += 1
 
         if do_apply:
-            # When live hot-reload is active, perform atomic Hot-Replace so the running
-            # App immediately loads updated steps while preserving user annotations:
-            #   1) read & preserve App annotations (title/pinned/starred/archived/group)
-            #   2) clone latest CLI DB to a fresh App UUID
-            #   3) hot-load fresh UUID via UpdateConversation
-            #   4) DeleteConversation(old_app_uuid) to cleanly swap out stale snapshot
-            use_hot_replace = bool(is_update and existing and hot_reload and has_inherited_ls_env())
+            use_hot_replace = bool(is_update and existing and eff_hot_reload and has_inherited_ls_env())
             old_app_uuid = existing["app_uuid"] if (is_update and existing) else None
-            preserved_ann = fetch_preserved_annotations(old_app_uuid) if (use_hot_replace and old_app_uuid) else {}
+            preserved_rpc: Dict[str, Any] = {}
+            preserved_disk: Dict[str, Any] = {}
+            if use_hot_replace and old_app_uuid:
+                preserved_rpc, preserved_disk = fetch_preserved_annotations(old_app_uuid, app_dir)
+            elif is_update and old_app_uuid:
+                preserved_disk = read_pbtxt_metadata(app_dir / "annotations" / f"{old_app_uuid}.pbtxt")
+
+            old_brain_dir = (app_dir / "brain" / old_app_uuid) if (use_hot_replace and old_app_uuid) else None
 
             try:
-                app_uuid, traj_id, eff_title, app_mtime_ns = clone_or_update_conversation(
+                app_uuid, traj_id, eff_title, app_mtime_ns, _max_ts = clone_or_update_conversation(
                     old_uuid,
                     db_path,
                     app_dir,
                     cli_dir,
                     target_proj if target_proj != orig_proj else None,
                     existing_app_uuid=None if use_hot_replace else old_app_uuid,
-                    existing_traj_id=None if use_hot_replace else (existing.get("trajectory_id") if (is_update and existing) else None),
-                    copy_brain=copy_brain,
-                    auto_title=auto_title,
+                    existing_traj_id=None
+                    if use_hot_replace
+                    else (existing.get("trajectory_id") if (is_update and existing) else None),
+                    copy_brain=eff_copy_brain,
+                    auto_title=eff_auto_title,
                     title_hint=title_hint,
                     uris=uris,
+                    sort_to_bottom=eff_sort_to_bottom,
+                    sort_to_bottom_years=eff_sort_years,
+                    auto_mark_read=eff_auto_mark_read,
+                    inbox_auto_resolve=eff_inbox_auto_resolve,
+                    archive_on_import=eff_archive_on_import,
+                    import_tags=eff_import_tags or None,
+                    preserved_disk_meta=preserved_disk or None,
+                    force_title=preserved_rpc.get("title") or None,
+                    is_new_import=not is_update,
+                    extra_src_brain=old_brain_dir,
                 )
             except Exception as e:
                 stats["errors"] += 1
                 print(f"[WARN] Failed syncing {old_uuid[:8]}..: {e}", flush=True)
                 continue
 
-            if preserved_ann.get("title"):
-                eff_title = preserved_ann["title"]
-                dst_ann = app_dir / "annotations" / f"{app_uuid}.pbtxt"
-                dst_ann.write_text(f'title:"{escape_pbtxt_string(eff_title)}"\n', encoding="utf-8")
+            rpc_ann = _build_rpc_annotations(
+                title=eff_title,
+                preserved_ann=preserved_rpc or None,
+                archive_on_import=eff_archive_on_import,
+                import_tags=eff_import_tags or None,
+                is_new=not is_update,
+            )
 
             hr_note = ""
             hot_replace_ok = False
-            if hot_reload:
-                ok, reason = hot_reload_conversation(app_uuid, eff_title, preserved_ann or None)
+            if eff_hot_reload:
+                ok, reason = hot_reload_conversation(app_uuid, eff_title, rpc_ann)
                 if ok:
                     stats["hot_reloaded"] += 1
                     hot_replace_ok = use_hot_replace
@@ -892,7 +2400,7 @@ def run_sync_pass(
                 else:
                     hr_note = f" | hot_reload={reason}"
                     if pending_hot_reload is not None and reason != "no_inherited_ls_env":
-                        pending_hot_reload[app_uuid] = eff_title
+                        pending_hot_reload[app_uuid] = rpc_ann
 
             # Only remove stale old App UUID after the replacement successfully hot-loaded
             if hot_replace_ok and old_app_uuid and old_app_uuid != app_uuid:
@@ -902,8 +2410,27 @@ def run_sync_pass(
                 old_brain = app_dir / "brain" / old_app_uuid
                 if old_brain.exists():
                     shutil.rmtree(old_brain, ignore_errors=True)
+            elif use_hot_replace and not hot_replace_ok and old_app_uuid and old_app_uuid != app_uuid:
+                # Roll back newly staged clone so the existing App UUID remains intact without duplicates
+                for staged in (
+                    app_dir / "conversations" / f"{app_uuid}.db",
+                    app_dir / "annotations" / f"{app_uuid}.pbtxt",
+                ):
+                    if staged.exists():
+                        staged.unlink()
+                staged_brain = app_dir / "brain" / app_uuid
+                if staged_brain.exists():
+                    shutil.rmtree(staged_brain, ignore_errors=True)
+                if pending_hot_reload is not None:
+                    pending_hot_reload.pop(app_uuid, None)
+                stats["errors"] += 1
+                print(
+                    f"[WARN] Hot-replace aborted for {old_uuid[:8]}.. ({hr_note.strip()}); keeping existing copy.",
+                    flush=True,
+                )
+                continue
 
-            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            now_iso = _now_utc_iso()
             import_map[old_uuid] = {
                 "app_uuid": app_uuid,
                 "trajectory_id": traj_id,
@@ -914,18 +2441,30 @@ def run_sync_pass(
                 "orig_project_id": orig_proj,
                 "target_project_id": target_proj,
                 "title": eff_title or "",
+                "interaction_mode": mode,
+                "archived": bool(rpc_ann.get("archived", False)),
+                "auto_marked_read": eff_auto_mark_read,
+                "inbox_resolved": eff_inbox_auto_resolve,
+                "sort_to_bottom": eff_sort_to_bottom,
+                "sort_to_bottom_years": eff_sort_years if eff_sort_to_bottom else 0,
                 "imported_at": (existing or {}).get("imported_at", now_iso),
                 "updated_at": now_iso,
             }
-            # Persist incrementally after each conversation so interruptions never cause duplicates
             save_import_map(map_path, import_map)
             map_dirty = False
 
             verb = "HOT-REPLACED" if hot_replace_ok else ("UPDATED" if is_update else "CLONED")
             stats["updated" if is_update else "created"] += 1
+            flags_note = ""
+            if eff_auto_mark_read:
+                flags_note += " | read"
+            if eff_sort_to_bottom:
+                flags_note += f" | bottom(-{eff_sort_years}y)"
+            if rpc_ann.get("archived"):
+                flags_note += " | archived"
             print(
                 f"[{verb}] {old_uuid[:8]}.. -> {app_uuid[:8]}.. | steps={steps} | "
-                f"proj={matched_label}{hr_note}",
+                f"proj={matched_label}{flags_note}{hr_note}",
                 flush=True,
             )
         else:
@@ -933,7 +2472,8 @@ def run_sync_pass(
             stats["updated" if is_update else "created"] += 1
             print(
                 f"[{verb}] {old_uuid[:8]}.. | steps={steps} | mode={mode} | "
-                f"proj={matched_label} | has_ann={(cli_dir / 'annotations' / f'{old_uuid}.pbtxt').exists()}",
+                f"proj={matched_label} | bottom={eff_sort_to_bottom} | "
+                f"auto_read={eff_auto_mark_read} | archive={eff_archive_on_import}",
                 flush=True,
             )
 
@@ -950,14 +2490,57 @@ def run_sync_pass(
             f"Summary ({mode_label}): created={stats['created']}, updated={stats['updated']}, "
             f"remapped={stats['remapped']}, hot_reloaded={stats['hot_reloaded']}, "
             f"unchanged={stats['skipped_unchanged']}, active={stats['skipped_active']}, "
-            f"min_steps={stats['skipped_min_steps']}, deleted={stats['skipped_deleted']}, "
-            f"diverged={stats['skipped_diverged']}, errors={stats['errors']}",
+            f"min_steps={stats['skipped_min_steps']}, filtered={stats['skipped_filtered']}, "
+            f"deleted={stats['skipped_deleted']}, diverged={stats['skipped_diverged']}, "
+            f"errors={stats['errors']}",
             flush=True,
         )
     return stats
 
 
-def main() -> int:
+class StatusReporter:
+    """Writes `cli_sync_status.json` only when meaningful state changes (SSD-friendly)."""
+
+    def __init__(self, status_path: Path) -> None:
+        self.status_path = status_path
+        self._last_fingerprint: Optional[str] = None
+
+    def write(self, payload: Dict[str, Any], *, force: bool = False) -> None:
+        comparable = {k: v for k, v in payload.items() if k != "updated_at"}
+        fp = json.dumps(comparable, sort_keys=True, ensure_ascii=False)
+        if not force and fp == self._last_fingerprint:
+            return
+        full = dict(payload)
+        full["updated_at"] = _now_utc_iso()
+        try:
+            _atomic_write_json(self.status_path, full)
+            self._last_fingerprint = fp
+        except OSError:
+            pass
+
+
+def consume_action_request(req_path: Path) -> Optional[Tuple[Optional[Dict[str, Any]], Optional[str]]]:
+    """Read and remove a queued action request file atomically if present."""
+    if not req_path.exists():
+        return None
+    try:
+        raw_text = req_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        req_path.unlink()
+    except OSError:
+        pass
+    try:
+        parsed = json.loads(raw_text)
+    except Exception as e:
+        return None, f"Invalid action request JSON: {e}"
+    if not isinstance(parsed, dict) or not parsed.get("action"):
+        return None, "Action request must be a JSON object with an 'action' field"
+    return parsed, None
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Safely clone/sync agy CLI conversations into Antigravity App."
     )
@@ -967,6 +2550,29 @@ def main() -> int:
         default=Path.home() / ".gemini",
         help="Path to .gemini root (default: ~/.gemini)",
     )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help=f"Path to hot-reloaded JSON config (default: <gemini-dir>/antigravity/{CONFIG_FILENAME})",
+    )
+    parser.add_argument(
+        "--init-config",
+        action="store_true",
+        help="Write default cli_sync_config.json (if missing, or with --force) and exit",
+    )
+    parser.add_argument(
+        "--show-config",
+        action="store_true",
+        help="Print effective merged configuration as JSON and exit",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force overwrite for --init-config, or run --apply even when enabled=false in config",
+    )
+
+    # Execution modes
     parser.add_argument(
         "--apply",
         action="store_true",
@@ -982,11 +2588,50 @@ def main() -> int:
         action="store_true",
         help="Run continuously as a lightweight background sync daemon / Antigravity Sidecar",
     )
+
+    # One-click batch management actions for already-imported conversations
+    parser.add_argument(
+        "--hide-imported",
+        action="store_true",
+        help="Archive all imported CLI conversations so they are hidden from the main App sidebar",
+    )
+    parser.add_argument(
+        "--show-imported",
+        action="store_true",
+        help="Unarchive all imported CLI conversations so they appear in the main App sidebar",
+    )
+    parser.add_argument(
+        "--mark-imported-read",
+        action="store_true",
+        help="Mark all already-imported CLI conversations as read in place",
+    )
+    parser.add_argument(
+        "--apply-sort-to-bottom",
+        action="store_true",
+        help="Apply current sort_to_bottom setting (or restore timestamps with --no-sort-to-bottom) to imported conversations",
+    )
+    parser.add_argument(
+        "--restore-timestamps",
+        action="store_true",
+        help="Restore original timestamps on already-imported CLI conversations (reverses sort_to_bottom)",
+    )
+    parser.add_argument(
+        "--apply-existing",
+        action="store_true",
+        help="Reconcile all already-imported CLI conversations with current config settings",
+    )
+    parser.add_argument(
+        "--sync-archive",
+        action="store_true",
+        help="When used with --apply-existing, also apply archive_on_import state to existing imported conversations",
+    )
+
+    # Core sync options (None = inherit from config/defaults)
     parser.add_argument(
         "--interval",
         type=float,
-        default=3.0,
-        help="Poll interval in seconds for --watch mode (default: 3.0)",
+        default=None,
+        help="Poll interval in seconds for --watch mode (default from config: 3.0)",
     )
     parser.add_argument(
         "--id",
@@ -997,8 +2642,8 @@ def main() -> int:
     parser.add_argument(
         "--min-steps",
         type=int,
-        default=1,
-        help="Skip conversations with fewer than N steps (default: 1)",
+        default=None,
+        help="Skip conversations with fewer than N steps (default from config: 1)",
     )
     parser.add_argument(
         "--limit",
@@ -1007,48 +2652,267 @@ def main() -> int:
         help="Maximum number of conversations to process per pass (0 = no limit)",
     )
     parser.add_argument(
-        "--keep-project",
+        "--enable",
+        dest="enabled",
         action="store_true",
-        help="Keep original project_id instead of mapping default-cli-project to matching App project",
+        default=None,
+        help="Override config enabled=true",
     )
     parser.add_argument(
-        "--copy-brain",
+        "--disable",
+        dest="enabled",
+        action="store_false",
+        default=None,
+        help="Override config enabled=false",
+    )
+
+    # Project routing
+    parser.add_argument(
+        "--keep-project",
         action="store_true",
+        help="Legacy shorthand for --project-routing keep",
+    )
+    parser.add_argument(
+        "--project-routing",
+        choices=VALID_PROJECT_ROUTING,
+        default=None,
+        help="How CLI conversations are assigned to App projects (match | standalone | dedicated | keep)",
+    )
+    parser.add_argument(
+        "--dedicated-project-id",
+        type=str,
+        default=None,
+        help="Target App project ID when --project-routing dedicated is used",
+    )
+
+    # Readability features
+    parser.add_argument(
+        "--auto-mark-read",
+        dest="auto_mark_read",
+        action="store_true",
+        default=None,
+        help="Mark newly synced CLI conversations as read automatically",
+    )
+    parser.add_argument(
+        "--no-auto-mark-read",
+        dest="auto_mark_read",
+        action="store_false",
+        default=None,
+        help="Disable automatic mark-as-read on import",
+    )
+    parser.add_argument(
+        "--inbox-auto-resolve",
+        dest="inbox_auto_resolve",
+        action="store_true",
+        default=None,
+        help="Also set inbox_resolved_at so CLI conversations collapse into Inbox Resolved",
+    )
+    parser.add_argument(
+        "--no-inbox-auto-resolve",
+        dest="inbox_auto_resolve",
+        action="store_false",
+        default=None,
+        help="Do not set inbox_resolved_at on import",
+    )
+    parser.add_argument(
+        "--sort-to-bottom",
+        dest="sort_to_bottom",
+        action="store_true",
+        default=None,
+        help="Shift cloned timestamps backwards so CLI conversations sort below native App conversations",
+    )
+    parser.add_argument(
+        "--no-sort-to-bottom",
+        dest="sort_to_bottom",
+        action="store_false",
+        default=None,
+        help="Keep original timestamps (disable sort-to-bottom)",
+    )
+    parser.add_argument(
+        "--sort-to-bottom-years",
+        type=int,
+        default=None,
+        help=f"Year offset for --sort-to-bottom ({MIN_SORT_YEARS}..{MAX_SORT_YEARS}, default: {DEFAULT_SORT_TO_BOTTOM_YEARS})",
+    )
+    parser.add_argument(
+        "--archive-on-import",
+        dest="archive_on_import",
+        action="store_true",
+        default=None,
+        help="Import CLI conversations as archived (hidden from main sidebar, visible in Archived Only)",
+    )
+    parser.add_argument(
+        "--no-archive-on-import",
+        dest="archive_on_import",
+        action="store_false",
+        default=None,
+        help="Do not archive CLI conversations on import",
+    )
+    parser.add_argument(
+        "--exclude-non-interactive",
+        dest="exclude_non_interactive",
+        action="store_true",
+        default=None,
+        help="Skip non-interactive CLI sessions (e.g. headless -p runs)",
+    )
+    parser.add_argument(
+        "--include-non-interactive",
+        dest="exclude_non_interactive",
+        action="store_false",
+        default=None,
+        help="Include non-interactive CLI sessions",
+    )
+    parser.add_argument(
+        "--import-tag",
+        action="append",
+        dest="import_tags",
+        default=None,
+        help="Tag to attach to synced conversations (repeatable; default from config: cli-sync)",
+    )
+    parser.add_argument(
+        "--no-import-tags",
+        action="store_true",
+        help="Do not attach any automatic tags to synced conversations",
+    )
+
+    # Brain / title / hot reload / guard toggles
+    parser.add_argument(
+        "--copy-brain",
+        dest="copy_brain",
+        action="store_true",
+        default=None,
         help="Incrementally copy brain/<old_uuid> to antigravity/brain/<app_uuid>",
     )
     parser.add_argument(
+        "--no-copy-brain",
+        dest="copy_brain",
+        action="store_false",
+        default=None,
+        help="Disable brain/ directory copying",
+    )
+    parser.add_argument(
         "--auto-title",
+        dest="auto_title",
         action="store_true",
+        default=None,
         help="Generate annotations/<app_uuid>.pbtxt with folder + preview when CLI has no title",
     )
     parser.add_argument(
+        "--no-auto-title",
+        dest="auto_title",
+        action="store_false",
+        default=None,
+        help="Disable automatic title synthesis",
+    )
+    parser.add_argument(
         "--hot-reload",
+        dest="hot_reload",
         action="store_true",
+        default=None,
         help="Call inherited local ConversationService/UpdateConversation for instant sidebar reload",
     )
     parser.add_argument(
+        "--no-hot-reload",
+        dest="hot_reload",
+        action="store_false",
+        default=None,
+        help="Disable local ConversationService RPC hot reload",
+    )
+    parser.add_argument(
         "--include-active",
+        dest="include_active",
         action="store_true",
+        default=None,
         help="Allow cloning conversations that currently hold a presence lock or -wal file",
     )
     parser.add_argument(
+        "--no-include-active",
+        dest="include_active",
+        action="store_false",
+        default=None,
+        help="Skip conversations holding a presence lock or -wal file",
+    )
+    parser.add_argument(
         "--reimport-deleted",
+        dest="reimport_deleted",
         action="store_true",
+        default=None,
         help="Re-import conversations whose cloned App .db was deleted by the user",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--no-reimport-deleted",
+        dest="reimport_deleted",
+        action="store_false",
+        default=None,
+        help="Respect manual deletion of cloned conversations inside the App",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    app_dir = args.gemini_dir / "antigravity"
+    config_path = args.config or (app_dir / CONFIG_FILENAME)
+    action_req_path = app_dir / ACTION_REQUEST_FILENAME
+    status_path = app_dir / STATUS_FILENAME
+
+    if args.init_config:
+        if config_path.exists() and not args.force:
+            print(f"[INFO] Config already exists (use --force to overwrite): {config_path}", flush=True)
+            return 0
+        _atomic_write_json(config_path, default_config())
+        print(f"[OK] Wrote default config: {config_path}", flush=True)
+        return 0
+
+    loader = HotConfigLoader(config_path)
+    base_cfg, _, _ = loader.load_if_changed(quiet=False)
+    eff_cfg = merge_cli_overrides(base_cfg, args)
+
+    if args.show_config:
+        print(json.dumps(eff_cfg, indent=2, ensure_ascii=False))
+        return 0
 
     wanted = set(args.ids) if args.ids else None
 
+    # One-click batch management CLI modes
+    batch_flags = [
+        (args.hide_imported, "hide_imported"),
+        (args.show_imported, "show_imported"),
+        (args.mark_imported_read, "mark_imported_read"),
+        (args.apply_sort_to_bottom, "apply_sort_to_bottom"),
+        (args.restore_timestamps, "restore_timestamps"),
+        (args.apply_existing, "apply_existing"),
+    ]
+    selected_actions = [name for flag, name in batch_flags if flag]
+    if selected_actions:
+        exit_code = 0
+        for act in selected_actions:
+            act_params: Dict[str, Any] = {}
+            if wanted:
+                act_params["ids"] = list(wanted)
+            if act == "apply_existing" and args.sync_archive:
+                act_params["sync_archive"] = True
+            res = run_batch_action(
+                action=act,
+                gemini_dir=args.gemini_dir,
+                cfg=eff_cfg,
+                params=act_params or None,
+            )
+            if res.get("status") != "ok":
+                exit_code = 1
+        return exit_code
+
     if args.watch:
-        lock = SingleInstanceLock(args.gemini_dir / "antigravity" / "cli_sync_watch.lock")
-        if not lock.acquire():
+        lock = SingleInstanceLock(app_dir / WATCH_LOCK_FILENAME)
+        if not lock.acquire(wait_seconds=6.0, poll_interval=0.25):
             print("[EXIT] Another cli_to_app_sync --watch instance is already running.", flush=True)
             return 0
 
         stop_flag = False
 
-        def _handle_stop(signum: int, _frame: Any) -> None:
+        def _handle_stop(_signum: int, _frame: Any) -> None:
             nonlocal stop_flag
             stop_flag = True
 
@@ -1056,47 +2920,158 @@ def main() -> int:
         if hasattr(signal, "SIGTERM"):
             signal.signal(signal.SIGTERM, _handle_stop)
 
-        has_ls_env = bool(
-            os.environ.get("ANTIGRAVITY_LS_ADDRESS")
-            and (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or os.environ.get("ANTIGRAVITY_LS_CSRF_TOKEN"))
-        )
+        started_at = _now_utc_iso()
+        ls_env = has_inherited_ls_env()
+        reporter = StatusReporter(status_path)
+        status_state: Dict[str, Any] = {
+            "schema_version": CONFIG_SCHEMA_VERSION,
+            "pid": os.getpid(),
+            "started_at": started_at,
+            "watching": True,
+            "enabled": eff_cfg["enabled"],
+            "has_ls_env": ls_env,
+            "config_path": str(config_path),
+            "config_error": loader.last_error,
+            "active_config": eff_cfg,
+            "last_sync_at": None,
+            "last_sync_stats": None,
+            "last_action": None,
+        }
+        reporter.write(status_state, force=True)
+
         print(
-            f"[START] cli_to_app_sync watch daemon | interval={args.interval}s | "
-            f"hot_reload={args.hot_reload} (ls_env={has_ls_env}) | "
-            f"copy_brain={args.copy_brain} | auto_title={args.auto_title}",
+            f"[START] cli_to_app_sync watch daemon | interval={eff_cfg['interval']}s | "
+            f"enabled={eff_cfg['enabled']} | hot_reload={eff_cfg['hot_reload']} (ls_env={ls_env}) | "
+            f"routing={eff_cfg['project_routing']} | auto_read={eff_cfg['auto_mark_read']} | "
+            f"sort_bottom={eff_cfg['sort_to_bottom']} | archive={eff_cfg['archive_on_import']}",
             flush=True,
         )
-        pending_hr: Dict[str, Optional[str]] = {}
+
+        pending_hr: Dict[str, Any] = {}
         first_pass = True
-        try:
-            while not stop_flag:
-                run_sync_pass(
+
+        def _process_queued_action(cur_cfg: Dict[str, Any]) -> bool:
+            """Process pending action request if present. Returns True if sync_now requested."""
+            consumed = consume_action_request(action_req_path)
+            if consumed is None:
+                return False
+            req_obj, req_err = consumed
+            if req_err or req_obj is None:
+                status_state["last_action"] = {
+                    "request_id": "",
+                    "action": "invalid",
+                    "status": "error",
+                    "message": req_err or "Invalid request",
+                    "stats": {},
+                    "completed_at": _now_utc_iso(),
+                }
+                reporter.write(status_state, force=True)
+                return False
+
+            req_id = str(req_obj.get("request_id") or "")
+            act = str(req_obj.get("action") or "")
+            act_params = req_obj.get("params") if isinstance(req_obj.get("params"), dict) else {}
+
+            if act == "sync_now":
+                raw_req_ids = act_params.get("ids")
+                req_wanted: Optional[Set[str]] = (
+                    {str(x) for x in raw_req_ids if x}
+                    if isinstance(raw_req_ids, list) and raw_req_ids
+                    else wanted
+                )
+                sync_stats = run_sync_pass(
                     gemini_dir=args.gemini_dir,
                     do_apply=True,
-                    wanted_ids=wanted,
-                    min_steps=args.min_steps,
+                    wanted_ids=req_wanted,
                     limit=args.limit,
-                    keep_project=args.keep_project,
-                    copy_brain=args.copy_brain,
-                    auto_title=args.auto_title,
-                    include_active=args.include_active,
-                    reimport_deleted=args.reimport_deleted,
-                    hot_reload=args.hot_reload,
-                    quiet_noop=not first_pass,
+                    quiet_noop=False,
                     pending_hot_reload=pending_hr,
+                    config=cur_cfg,
+                    ignore_disabled=bool(act_params.get("force", True)),
                 )
+                status_state["last_sync_at"] = _now_utc_iso()
+                status_state["last_sync_stats"] = sync_stats
+                status_state["last_action"] = {
+                    "request_id": req_id,
+                    "action": act,
+                    "status": "ok" if sync_stats["errors"] == 0 else "error",
+                    "message": (
+                        f"Sync complete: created={sync_stats['created']}, "
+                        f"updated={sync_stats['updated']}, errors={sync_stats['errors']}"
+                    ),
+                    "stats": sync_stats,
+                    "completed_at": _now_utc_iso(),
+                }
+                reporter.write(status_state, force=True)
+                return True
+
+            res = run_batch_action(
+                action=act,
+                gemini_dir=args.gemini_dir,
+                cfg=cur_cfg,
+                params=act_params,
+            )
+            status_state["last_action"] = {
+                "request_id": req_id,
+                "action": act,
+                "status": res["status"],
+                "message": res["message"],
+                "stats": res["stats"],
+                "completed_at": _now_utc_iso(),
+            }
+            reporter.write(status_state, force=True)
+            return False
+
+        try:
+            while not stop_flag:
+                base_cfg, cfg_changed, cfg_err = loader.load_if_changed(quiet=False)
+                eff_cfg = merge_cli_overrides(base_cfg, args)
+                status_state["enabled"] = eff_cfg["enabled"]
+                status_state["config_error"] = cfg_err
+                status_state["active_config"] = eff_cfg
+                if cfg_changed or cfg_err:
+                    reporter.write(status_state)
+
+                handled_sync_now = _process_queued_action(eff_cfg)
+
+                if not handled_sync_now:
+                    pass_stats = run_sync_pass(
+                        gemini_dir=args.gemini_dir,
+                        do_apply=True,
+                        wanted_ids=wanted,
+                        limit=args.limit,
+                        quiet_noop=not first_pass,
+                        pending_hot_reload=pending_hr,
+                        config=eff_cfg,
+                    )
+                    if (
+                        first_pass
+                        or pass_stats["created"]
+                        or pass_stats["updated"]
+                        or pass_stats["hot_reloaded"]
+                        or pass_stats["errors"]
+                    ):
+                        status_state["last_sync_at"] = _now_utc_iso()
+                        status_state["last_sync_stats"] = pass_stats
+                        reporter.write(status_state)
+
                 first_pass = False
-                # Responsive sleep in 0.5s slices
-                deadline = time.monotonic() + max(0.5, args.interval)
+
+                # Responsive 0.5s slices: wake immediately on config edits or UI batch action requests
+                deadline = time.monotonic() + max(0.5, float(eff_cfg["interval"]))
                 while not stop_flag and time.monotonic() < deadline:
+                    if action_req_path.exists() or loader.has_stat_changed():
+                        break
                     time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
         finally:
+            status_state["watching"] = False
+            reporter.write(status_state, force=True)
             lock.release()
             print("[STOP] cli_to_app_sync watch daemon stopped cleanly.", flush=True)
         return 0
 
     do_apply = bool(args.apply) and not bool(args.dry_run)
-    if do_apply and not args.hot_reload and is_desktop_app_running():
+    if do_apply and not eff_cfg["hot_reload"] and is_desktop_app_running():
         print(
             "[NOTE] Antigravity.exe is running. Pass --hot-reload (when LS env is inherited) "
             "or restart Antigravity App so newly cloned conversations appear in the sidebar and search."
@@ -1106,14 +3081,9 @@ def main() -> int:
         gemini_dir=args.gemini_dir,
         do_apply=do_apply,
         wanted_ids=wanted,
-        min_steps=args.min_steps,
         limit=args.limit,
-        keep_project=args.keep_project,
-        copy_brain=args.copy_brain,
-        auto_title=args.auto_title,
-        include_active=args.include_active,
-        reimport_deleted=args.reimport_deleted,
-        hot_reload=args.hot_reload,
+        config=eff_cfg,
+        ignore_disabled=bool(args.force),
     )
     return 0
 

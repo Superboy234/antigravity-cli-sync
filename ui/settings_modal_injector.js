@@ -1,0 +1,1896 @@
+/* Antigravity CLI Conversation Sync — Native Settings Modal Integration (zero deps, DOM-safe, CSP-free) */
+(() => {
+  'use strict';
+
+  const BRIDGE_VERSION = '__CLI_SYNC_BRIDGE_VERSION__';
+  const BINDING_NAME = '__cliSyncBridgeCall';
+  const STYLE_ID = 'cli-sync-modal-style';
+  const DIVIDER_ID = 'cli-sync-settings-nav-divider';
+  const NAV_WRAP_ID = 'cli-sync-settings-nav-wrap';
+  const NAV_BTN_ID = 'cli-sync-settings-nav-btn';
+  const PANE_ID = 'cli-sync-settings-pane';
+  const ATTR_OPEN = 'data-cli-sync-settings-open';
+  const ATTR_RIGHT = 'data-cli-sync-right-pane';
+
+  if (typeof document === 'undefined' || !document.documentElement) {
+    return;
+  }
+
+  // Tear down any previous injection cleanly before mounting this version
+  if (typeof window.__cliSyncModalCleanup === 'function') {
+    try {
+      window.__cliSyncModalCleanup();
+    } catch {
+      // Ignore cleanup errors from older revisions
+    }
+  }
+
+  const I18N = {
+    zh: {
+      navLabel: 'CLI 同步設置',
+      title: 'CLI 對話同步設置',
+      subtitle: '管理 agy CLI 對話自動同步、側邊欄可讀性、過濾條件與批次操作。',
+      refresh: '重新整理',
+      syncNow: '立即同步',
+      statSynced: '已同步總數',
+      statVisible: '側邊欄顯示',
+      statArchived: '已封存隱藏',
+      statCli: 'CLI 來源數',
+      tabGeneral: '一般與可讀性',
+      tabFilters: '篩選條件',
+      tabActions: '批次操作',
+      tabHistory: '已同步清單',
+      statusRunning: '同步服務運行中',
+      statusPaused: '已暫停自動同步',
+      statusStopped: '同步服務未執行',
+      masterTitle: '啟用自動背景同步',
+      masterDesc: '關閉後 Sidecar 維持待命，不再自動導入新 CLI 對話；已同步對話不受影響。',
+      secReadability: '側邊欄可讀性與整理',
+      autoReadTitle: '導入時自動標為已讀',
+      autoReadDesc: '新導入或更新的 CLI 對話不顯示未讀標記。',
+      inboxResolveTitle: 'Inbox 模式自動歸入已解決',
+      inboxResolveDesc: '同時寫入 resolved 時間戳，讓 CLI 對話自動摺疊於 Inbox 底部。',
+      sortBottomTitle: '排序時置底於原生 App 對話下方',
+      sortBottomDesc: '統一平移導入副本的時間戳，完整保留 CLI 對話間的相對順序。',
+      sortYearsTitle: '置底時間位移（年）',
+      sortYearsDesc: '範圍 1–25 年（預設 10 年），絕不修改來源 CLI 資料庫。',
+      archiveTitle: '導入後自動封存隱藏（Archived）',
+      archiveDesc: '主側邊欄不顯示新導入的 CLI 對話，隨時可於 Archived Only 或 Ctrl+K 檢視。',
+      secRouting: '專案歸類與標籤',
+      routingTitle: '專案歸類模式',
+      routingMatch: '自動匹配現有 App 專案（match）',
+      routingStandalone: '全部收進底部可折疊 Standalone 區（standalone）',
+      routingDedicated: '全部歸入單一指定專案（dedicated）',
+      routingKeep: '保留原始 CLI 專案 ID（keep）',
+      fallbackTitle: '未匹配專案時歸入 Standalone 區',
+      fallbackDesc: '將未匹配的 default-cli-project 對應為 outside-of-project 避免遺失。',
+      dedicatedTitle: '指定目標專案',
+      pickProject: '選擇現有 App 專案…',
+      tagsTitle: '導入自動標籤（逗號分隔）',
+      tagsDesc: '寫入 annotations.tags（預設 cli-sync），方便區分同步來源。',
+      secEngine: '同步引擎選項',
+      intervalTitle: '輪詢監看間隔（秒）',
+      intervalDesc: '背景 Sidecar 掃描新 CLI 對話的頻率（0.5–3600 秒，預設 3 秒）。',
+      copyBrainTitle: '增量複製 brain/ 產物與日誌',
+      copyBrainDesc: '同步 CLI 產生的報告、圖片與工作紀錄至 App。',
+      autoTitleTitle: '自動補全無標題對話名稱',
+      autoTitleDesc: '為無標題（如 -p 單次執行）對話產生 [CLI · 資料夾] 標題。',
+      hotReloadTitle: '即時熱重載（免重啟 App）',
+      hotReloadDesc: '即時將新對話載入側邊欄與全文搜尋索引。',
+      includeActiveTitle: '包含進行中的 CLI 會話',
+      includeActiveDesc: '預設關閉，跳過正被鎖定或含 -wal 的活動會話。',
+      reimportDeletedTitle: '重新導入已在 App 手動刪除的對話',
+      reimportDeletedDesc: '預設關閉，尊重在 App 中手動刪除的紀錄。',
+      resetDefaults: '恢復預設值',
+      secFilterType: '會話類型與長度過濾',
+      exclNonIntTitle: '排除非互動式（-p / headless）CLI 對話',
+      exclNonIntDesc: '僅保留互動式終端機對話，大幅濾除自動化腳本雜訊。',
+      modeTitle: '互動模式精細過濾',
+      modeAll: '不限制（全部互動模式）',
+      modeInteractive: '僅互動式會話（mode = 1）',
+      modeNonInteractive: '僅非互動式 -p 會話（mode = 2）',
+      minStepsTitle: '最少步驟門檻（min_steps）',
+      minStepsDesc: '步驟數低於此值的空白或極短對話將被略過（預設 1）。',
+      secFilterRules: '專案、工作區與標題過濾規則',
+      incProjTitle: '專案白名單（每行一個 ID 或名稱）',
+      excProjTitle: '專案黑名單（每行一個 ID 或名稱）',
+      incWsTitle: '工作區路徑白名單（每行一條 glob / 子字串）',
+      excWsTitle: '工作區路徑黑名單（每行一條 glob / 子字串）',
+      excRegexTitle: '標題排除正規表達式（每行一條）',
+      secActions: '既有已同步對話一鍵操作',
+      actApplyTitle: '立即套用目前設定至既有對話',
+      actApplyDesc: '先儲存目前設定，再對所有已導入 CLI 對話一次套用已讀、封存、歸類與置底。',
+      actApplyBtn: '套用至既有對話',
+      actHideTitle: '一鍵隱藏全部 CLI 對話',
+      actHideDesc: '標記全部已導入 CLI 對話為 Archived（不刪資料）。',
+      actHideBtn: '全部隱藏（封存）',
+      actShowTitle: '一鍵顯示全部 CLI 對話',
+      actShowDesc: '取消封存全部已導入 CLI 對話，恢復顯示於側邊欄。',
+      actShowBtn: '全部顯示',
+      actReadTitle: '一鍵全部標為已讀',
+      actReadDesc: '原地補寫閱讀時間戳消除未讀提示，不改動 UUID。',
+      actReadBtn: '全部標已讀',
+      actBottomTitle: '一鍵全部排序置底',
+      actBottomDesc: '依目前設定位移年數透過安全 Hot-Replace 沉底。',
+      actBottomBtn: '套用排序置底',
+      actRestoreTitle: '還原原始時間戳',
+      actRestoreDesc: '取消置底並還原來源 CLI 原始時間順序。',
+      actRestoreBtn: '還原原始時間',
+      actSyncTitle: '強制立即同步一次',
+      actSyncDesc: '立即掃描同步最新 CLI 對話（即使暫停自動同步仍單次執行）。',
+      actSyncBtn: '強制同步',
+      lastActionTitle: '最近執行結果',
+      noActionYet: '尚未執行任何批次操作。',
+      searchPh: '搜尋標題、UUID、專案…',
+      histAll: '全部狀態',
+      histVisible: '顯示中',
+      histArchived: '已封存',
+      histDeleted: 'App 已刪除',
+      badgeVisible: '顯示中',
+      badgeArchived: '已封存',
+      badgeDeleted: '已刪除',
+      badgeRead: '已讀',
+      badgeBottom: '已置底',
+      emptyHistory: '沒有符合條件的已同步 CLI 對話。',
+      untitled: '（無標題）',
+      stepsUnit: '步驟',
+      unsaved: '有尚未儲存的設定變更',
+      discard: '放棄變更',
+      saveApply: '儲存並熱套用',
+      savedOk: '已儲存設定，Sidecar 將自動熱套用。',
+      resetOk: '已恢復預設設定。',
+      resetConfirm: '確定要將 CLI 對話同步設定恢復為預設值嗎？',
+      actionRunning: '正在執行操作…',
+      actionDone: '操作完成',
+      actionQueued: '已交付背景 Sidecar 處理中…',
+      actionFailed: '操作失敗',
+      errDedicated: '選擇「指定專案」模式時，請指定目標專案 ID。',
+      errRegex: '正規表達式語法錯誤：',
+      errBridge: '與本機設定服務連線中斷，請確認 cli-conversation-sync 插件已啟用。',
+    },
+    en: {
+      navLabel: 'CLI Sync',
+      title: 'CLI Conversation Sync',
+      subtitle: 'Configure agy CLI sync, sidebar readability, pre-import filters, and one-click batch actions.',
+      refresh: 'Refresh',
+      syncNow: 'Sync Now',
+      statSynced: 'Total Synced',
+      statVisible: 'Visible',
+      statArchived: 'Archived',
+      statCli: 'CLI Sources',
+      tabGeneral: 'General & Readability',
+      tabFilters: 'Filters',
+      tabActions: 'Batch Actions',
+      tabHistory: 'Synced History',
+      statusRunning: 'Sidecar Running',
+      statusPaused: 'Auto-Sync Paused',
+      statusStopped: 'Sidecar Stopped',
+      masterTitle: 'Enable Automatic Background Sync',
+      masterDesc: 'When off, the sidecar stays idle without importing new CLI chats; existing chats stay untouched.',
+      secReadability: 'Sidebar Readability & Cleanup',
+      autoReadTitle: 'Auto Mark as Read on Import',
+      autoReadDesc: 'Newly imported or updated CLI chats will not trigger unread badges.',
+      inboxResolveTitle: 'Auto-Resolve in Inbox Mode',
+      inboxResolveDesc: 'Sets inbox_resolved_at so CLI chats collapse into Inbox Resolved.',
+      sortBottomTitle: 'Sort CLI Chats Below Native App Chats',
+      sortBottomDesc: 'Shifts cloned timestamps backwards while preserving exact relative order among CLI chats.',
+      sortYearsTitle: 'Bottom Sort Offset (Years)',
+      sortYearsDesc: 'Range 1–25 years (default 10). Source CLI databases are never modified.',
+      archiveTitle: 'Archive (Hide) on Import',
+      archiveDesc: 'Hides newly imported CLI chats from the main sidebar; always available in Archived Only or Ctrl+K.',
+      secRouting: 'Project Routing & Tags',
+      routingTitle: 'Project Routing Mode',
+      routingMatch: 'Match existing App project (match)',
+      routingStandalone: 'Collapsible Standalone section (standalone)',
+      routingDedicated: 'Single dedicated project (dedicated)',
+      routingKeep: 'Keep original CLI project ID (keep)',
+      fallbackTitle: 'Fallback Unmatched CLI Sessions to Standalone',
+      fallbackDesc: 'Routes unmatched default-cli-project chats to outside-of-project so they stay visible.',
+      dedicatedTitle: 'Dedicated Target Project',
+      pickProject: 'Pick an existing App project…',
+      tagsTitle: 'Import Tags (comma-separated)',
+      tagsDesc: 'Written to annotations.tags (default: cli-sync) for easy identification.',
+      secEngine: 'Sync Engine Options',
+      intervalTitle: 'Watch Poll Interval (seconds)',
+      intervalDesc: 'How often the background sidecar scans for completed CLI chats (0.5–3600s, default 3s).',
+      copyBrainTitle: 'Copy brain/ Artifacts & Logs',
+      copyBrainDesc: 'Incrementally copies reports, images, and logs from CLI brain directories.',
+      autoTitleTitle: 'Auto-Title Untitled CLI Sessions',
+      autoTitleDesc: 'Generates readable [CLI · folder] titles for untitled sessions like -p runs.',
+      hotReloadTitle: 'Live Hot-Reload (No Restart)',
+      hotReloadDesc: 'Loads new and updated conversations straight into the sidebar and search index.',
+      includeActiveTitle: 'Include Active CLI Sessions',
+      includeActiveDesc: 'Off by default (skips locked or -wal sessions for crash-safe snapshots).',
+      reimportDeletedTitle: 'Re-import Manually Deleted Conversations',
+      reimportDeletedDesc: 'Off by default (respects conversations deleted inside the App).',
+      resetDefaults: 'Reset Defaults',
+      secFilterType: 'Session Type & Length',
+      exclNonIntTitle: 'Exclude Non-Interactive (-p / headless) Sessions',
+      exclNonIntDesc: 'Imports only interactive terminal chats, filtering out scripted runs.',
+      modeTitle: 'Explicit Interaction Mode Filter',
+      modeAll: 'Any interaction mode',
+      modeInteractive: 'Interactive only (mode = 1)',
+      modeNonInteractive: 'Non-interactive -p only (mode = 2)',
+      minStepsTitle: 'Minimum Steps Threshold (min_steps)',
+      minStepsDesc: 'Skip empty or trivial sessions with fewer than N steps (default 1).',
+      secFilterRules: 'Project, Workspace & Title Rules',
+      incProjTitle: 'Include Projects (one ID or name per line)',
+      excProjTitle: 'Exclude Projects (one ID or name per line)',
+      incWsTitle: 'Include Workspace Patterns (one glob/substring per line)',
+      excWsTitle: 'Exclude Workspace Patterns (one glob/substring per line)',
+      excRegexTitle: 'Exclude Title Regex (one pattern per line)',
+      secActions: 'One-Click Actions for Existing Synced Chats',
+      actApplyTitle: 'Apply Current Settings to Existing Chats',
+      actApplyDesc: 'Saves current draft if needed, then applies read, archive, routing, and sort-to-bottom settings.',
+      actApplyBtn: 'Apply to Existing',
+      actHideTitle: 'Hide All CLI Chats (Archive)',
+      actHideDesc: 'Marks all imported CLI chats as archived without deleting data.',
+      actHideBtn: 'Hide All',
+      actShowTitle: 'Show All CLI Chats (Unarchive)',
+      actShowDesc: 'Unarchives all imported CLI chats so they reappear in the sidebar.',
+      actShowBtn: 'Show All',
+      actReadTitle: 'Mark All CLI Chats as Read',
+      actReadDesc: 'Updates read timestamps in place without changing UUIDs.',
+      actReadBtn: 'Mark All Read',
+      actBottomTitle: 'Sort All Existing CLI Chats to Bottom',
+      actBottomDesc: 'Applies the configured year offset via atomic Hot-Replace.',
+      actBottomBtn: 'Sort to Bottom',
+      actRestoreTitle: 'Restore Original Timestamps',
+      actRestoreDesc: 'Reverses sort-to-bottom using source CLI timestamps.',
+      actRestoreBtn: 'Restore Timestamps',
+      actSyncTitle: 'Force One-Shot Sync Now',
+      actSyncDesc: 'Runs a single sync pass immediately even when auto-sync is paused.',
+      actSyncBtn: 'Run Sync Now',
+      lastActionTitle: 'Last Action Result',
+      noActionYet: 'No batch action has been run yet.',
+      searchPh: 'Search title, UUID, project…',
+      histAll: 'All states',
+      histVisible: 'Visible',
+      histArchived: 'Archived',
+      histDeleted: 'Deleted in App',
+      badgeVisible: 'Visible',
+      badgeArchived: 'Archived',
+      badgeDeleted: 'Deleted',
+      badgeRead: 'Read',
+      badgeBottom: 'Bottom',
+      emptyHistory: 'No synced CLI conversations match the current filter.',
+      untitled: '(Untitled)',
+      stepsUnit: 'steps',
+      unsaved: 'You have unsaved changes',
+      discard: 'Discard',
+      saveApply: 'Save & Hot-Apply',
+      savedOk: 'Saved. Running sidecar will hot-reload automatically.',
+      resetOk: 'Configuration reset to defaults.',
+      resetConfirm: 'Reset all CLI sync settings back to defaults?',
+      actionRunning: 'Running action…',
+      actionDone: 'Action completed',
+      actionQueued: 'Accepted by background sidecar…',
+      actionFailed: 'Action failed',
+      errDedicated: 'Dedicated project ID is required when routing mode is "dedicated".',
+      errRegex: 'Invalid regular expression: ',
+      errBridge: 'Connection to local settings service unavailable.',
+    },
+  };
+
+  function detectLang() {
+    try {
+      const saved = window.localStorage.getItem('cli_sync_modal_lang');
+      if (saved === 'zh' || saved === 'en') return saved;
+    } catch {
+      // Ignore storage access errors
+    }
+    const nav = String((navigator && navigator.language) || '').toLowerCase();
+    const docLang = String((document.documentElement && document.documentElement.lang) || '').toLowerCase();
+    if (nav.startsWith('zh') || docLang.startsWith('zh')) return 'zh';
+    const sample = document.querySelector('[data-testid="settings-sidebar"] h1');
+    if (sample && /[\u4e00-\u9fff]/.test(sample.textContent || '')) return 'zh';
+    return 'en';
+  }
+
+  const state = {
+    disposed: false,
+    lang: detectLang(),
+    tab: 'general',
+    tabOpen: false,
+    serverConfig: null,
+    draft: null,
+    projects: [],
+    status: null,
+    summary: null,
+    configError: '',
+    configPath: '',
+    importedItems: [],
+    importedFiltered: 0,
+    histQuery: '',
+    histState: 'all',
+    busyAction: false,
+    toastMsg: '',
+    toastErr: false,
+    toastTimer: null,
+    activeDlg: null,
+    activeSidebar: null,
+    boundSidebarClick: null,
+    scanTimer: null,
+    pollTimer: null,
+    reqSeq: 0,
+    pendingReqs: new Map(),
+  };
+
+  const t = (key) => (I18N[state.lang] && I18N[state.lang][key]) || I18N.en[key] || key;
+
+  function deepClone(v) {
+    return JSON.parse(JSON.stringify(v));
+  }
+
+  function isDirty() {
+    if (!state.serverConfig || !state.draft) return false;
+    return JSON.stringify(state.serverConfig) !== JSON.stringify(state.draft);
+  }
+
+  function linesToList(text) {
+    const out = [];
+    for (const raw of String(text || '').split(/\r?\n/)) {
+      const s = raw.trim();
+      if (s && !out.includes(s)) out.push(s);
+    }
+    return out;
+  }
+
+  function commaToList(text) {
+    const out = [];
+    for (const raw of String(text || '').split(',')) {
+      const s = raw.trim();
+      if (s && !out.includes(s)) out.push(s);
+    }
+    return out;
+  }
+
+  function validateRegexes(patterns) {
+    for (const pat of patterns || []) {
+      try {
+        new RegExp(pat);
+      } catch (err) {
+        return `${pat} (${err.message})`;
+      }
+    }
+    return '';
+  }
+
+  // ---------- CDP Bridge RPC ----------
+  window.__cliSyncBridgeReply = (reply) => {
+    if (!reply || typeof reply !== 'object') return;
+    const id = String(reply.id || '');
+    const entry = state.pendingReqs.get(id);
+    if (!entry) return;
+    state.pendingReqs.delete(id);
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.resolve(reply);
+  };
+
+  function bridgeCall(method, payload = {}, timeoutMs = 20000) {
+    return new Promise((resolve) => {
+      const fn = window[BINDING_NAME];
+      if (typeof fn !== 'function') {
+        resolve({ ok: false, status: 503, data: { ok: false, error: t('errBridge') } });
+        return;
+      }
+      const id = `r${++state.reqSeq}_${Date.now()}`;
+      const timer = setTimeout(() => {
+        state.pendingReqs.delete(id);
+        resolve({ ok: false, status: 504, data: { ok: false, error: 'Bridge timeout' } });
+      }, timeoutMs);
+      state.pendingReqs.set(id, { resolve, timer });
+      try {
+        fn(JSON.stringify({ id, method, payload }));
+      } catch (err) {
+        clearTimeout(timer);
+        state.pendingReqs.delete(id);
+        resolve({ ok: false, status: 500, data: { ok: false, error: String(err && err.message ? err.message : err) } });
+      }
+    });
+  }
+
+  // ---------- Styles (scoped exclusively to cli-sync-* selectors) ----------
+  const MODAL_CSS = `
+#${DIVIDER_ID} {
+  margin: 6px 16px 6px 16px;
+  border-top: 1px solid var(--sidebar-border, var(--border, rgba(128, 128, 128, 0.14)));
+}
+#${NAV_WRAP_ID} {
+  margin: 0 8px;
+}
+#${NAV_BTN_ID} {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--foreground, inherit);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 400;
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+  user-select: none;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+#${NAV_BTN_ID}:hover {
+  background-color: var(--sidebar-muted, var(--muted, rgba(128, 128, 128, 0.10)));
+}
+#${NAV_BTN_ID}:focus-visible {
+  outline: 2px solid var(--primary, #2563eb);
+  outline-offset: -2px;
+}
+#${NAV_BTN_ID} .cs-nav-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+#${NAV_BTN_ID} .cs-nav-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#${NAV_BTN_ID} .cs-nav-ver {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 11px;
+  color: var(--muted-foreground, #888);
+  flex-shrink: 0;
+}
+[${ATTR_OPEN}="1"] #${NAV_BTN_ID} {
+  background-color: var(--sidebar-secondary, var(--secondary, rgba(128, 128, 128, 0.16))) !important;
+  color: var(--foreground, inherit) !important;
+  font-weight: 500 !important;
+}
+[${ATTR_OPEN}="1"] [data-testid="settings-sidebar"] button:not(#${NAV_BTN_ID}):not(:hover) {
+  background-color: transparent !important;
+  font-weight: 400 !important;
+}
+[${ATTR_OPEN}="1"] [${ATTR_RIGHT}="1"] > :not(#${PANE_ID}):not(button):not([data-testid*="close"]) {
+  display: none !important;
+}
+#${PANE_ID} {
+  display: none;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  padding: 32px 24px 88px 24px;
+  background: transparent;
+  color: var(--foreground, inherit);
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 13.5px;
+  line-height: 1.48;
+  -webkit-font-smoothing: antialiased;
+}
+[${ATTR_OPEN}="1"] #${PANE_ID} {
+  display: block;
+}
+#${PANE_ID} *, #${PANE_ID} *::before, #${PANE_ID} *::after {
+  box-sizing: border-box;
+}
+#${PANE_ID} .cs-wrap {
+  width: 100%;
+  max-width: 640px;
+  margin: 0 auto;
+}
+#${PANE_ID} .cs-hdr {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+#${PANE_ID} .cs-title {
+  margin: 0;
+  font-size: 18px;
+  line-height: 26px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+#${PANE_ID} .cs-sub {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  color: var(--muted-foreground, #71717a);
+}
+#${PANE_ID} .cs-hdr-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+#${PANE_ID} .cs-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+#${PANE_ID} .cs-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 550;
+  background: var(--secondary, rgba(128, 128, 128, 0.12));
+  color: var(--secondary-foreground, var(--foreground, inherit));
+}
+#${PANE_ID} .cs-badge-ok {
+  background: rgba(16, 185, 129, 0.14);
+  color: var(--success, #10b981);
+}
+#${PANE_ID} .cs-badge-warn {
+  background: rgba(217, 119, 6, 0.15);
+  color: var(--warning, #d97706);
+}
+#${PANE_ID} .cs-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+#${PANE_ID} .cs-alert {
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  background: rgba(220, 38, 38, 0.12);
+  color: var(--error, #dc2626);
+  border: 1px solid rgba(220, 38, 38, 0.25);
+}
+#${PANE_ID} .cs-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+#${PANE_ID} .cs-stat {
+  background: var(--card, var(--muted, rgba(128, 128, 128, 0.05)));
+  border: 1px solid var(--card-border, var(--border, rgba(128, 128, 128, 0.14)));
+  border-radius: 9px;
+  padding: 9px 11px;
+}
+#${PANE_ID} .cs-stat-val {
+  font-size: 16px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+#${PANE_ID} .cs-stat-lbl {
+  font-size: 11px;
+  color: var(--muted-foreground, #71717a);
+  margin-top: 2px;
+}
+#${PANE_ID} .cs-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--border, rgba(128, 128, 128, 0.14));
+  margin-bottom: 14px;
+  overflow-x: auto;
+}
+#${PANE_ID} .cs-tab {
+  appearance: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--muted-foreground, #71717a);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 8px 10px 9px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+#${PANE_ID} .cs-tab:hover {
+  color: var(--foreground, inherit);
+}
+#${PANE_ID} .cs-tab.active {
+  color: var(--primary, #2563eb);
+  border-bottom-color: var(--primary, #2563eb);
+  font-weight: 600;
+}
+#${PANE_ID} .cs-card {
+  background: var(--card, var(--muted, rgba(128, 128, 128, 0.04)));
+  border: 1px solid var(--card-border, var(--border, rgba(128, 128, 128, 0.14)));
+  border-radius: 12px;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+#${PANE_ID} .cs-card-title {
+  margin: 0 0 10px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+#${PANE_ID} .cs-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 9px 0;
+  border-top: 1px solid var(--border, rgba(128, 128, 128, 0.10));
+}
+#${PANE_ID} .cs-row:first-child,
+#${PANE_ID} .cs-col:first-child {
+  border-top: none;
+  padding-top: 2px;
+}
+#${PANE_ID} .cs-row-sub {
+  padding-left: 12px;
+  margin-left: 3px;
+  border-left: 2px solid var(--border, rgba(128, 128, 128, 0.18));
+}
+#${PANE_ID} .cs-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 0;
+  border-top: 1px solid var(--border, rgba(128, 128, 128, 0.10));
+}
+#${PANE_ID} .cs-meta {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+#${PANE_ID} .cs-lbl {
+  font-size: 13px;
+  font-weight: 500;
+  display: block;
+}
+#${PANE_ID} .cs-desc {
+  font-size: 12px;
+  color: var(--muted-foreground, #71717a);
+  margin-top: 2px;
+}
+#${PANE_ID} .cs-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+#${PANE_ID} .cs-switch input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+}
+#${PANE_ID} .cs-track {
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.32);
+  position: relative;
+  transition: background-color 140ms ease;
+}
+#${PANE_ID} .cs-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 140ms ease;
+}
+#${PANE_ID} .cs-switch input:checked + .cs-track {
+  background: var(--primary, #2563eb);
+}
+#${PANE_ID} .cs-switch input:checked + .cs-track::after {
+  transform: translateX(16px);
+}
+#${PANE_ID} .cs-input,
+#${PANE_ID} .cs-select,
+#${PANE_ID} .cs-textarea {
+  font-family: inherit;
+  font-size: 12.5px;
+  color: var(--foreground, inherit);
+  background: var(--background, transparent);
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
+  border-radius: 7px;
+  padding: 6px 9px;
+  width: 100%;
+  min-width: 0;
+}
+#${PANE_ID} .cs-num {
+  width: 84px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+#${PANE_ID} .cs-textarea {
+  resize: vertical;
+  min-height: 62px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 12px;
+}
+#${PANE_ID} .cs-split {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+#${PANE_ID} .cs-split > * {
+  flex: 1 1 180px;
+}
+#${PANE_ID} .cs-btn {
+  appearance: none;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
+  border-radius: 7px;
+  background: var(--secondary, rgba(128, 128, 128, 0.10));
+  color: var(--foreground, inherit);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 5px 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+#${PANE_ID} .cs-btn:hover:not(:disabled) {
+  background: var(--muted, rgba(128, 128, 128, 0.18));
+}
+#${PANE_ID} .cs-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+#${PANE_ID} .cs-btn-primary {
+  background: var(--primary, #2563eb);
+  border-color: var(--primary, #2563eb);
+  color: var(--primary-foreground, #ffffff);
+}
+#${PANE_ID} .cs-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+  background: var(--primary, #2563eb);
+}
+#${PANE_ID} .cs-btn-danger {
+  background: transparent;
+  border-color: rgba(220, 38, 38, 0.35);
+  color: var(--error, #dc2626);
+}
+#${PANE_ID} .cs-action-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+#${PANE_ID} .cs-action-card {
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.16));
+  border-radius: 10px;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+  background: var(--background, transparent);
+}
+#${PANE_ID} .cs-action-card.cs-wide {
+  grid-column: 1 / -1;
+  border-color: var(--primary, #2563eb);
+}
+#${PANE_ID} .cs-action-desc {
+  font-size: 12px;
+  color: var(--muted-foreground, #71717a);
+  flex: 1 1 auto;
+}
+#${PANE_ID} .cs-box {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--background, transparent);
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.14));
+  color: var(--muted-foreground, #71717a);
+}
+#${PANE_ID} .cs-hist-row {
+  padding: 9px 2px;
+  border-top: 1px solid var(--border, rgba(128, 128, 128, 0.10));
+}
+#${PANE_ID} .cs-hist-row:first-child {
+  border-top: none;
+}
+#${PANE_ID} .cs-hist-title {
+  font-size: 13px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#${PANE_ID} .cs-hist-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--muted-foreground, #71717a);
+}
+#${PANE_ID} .cs-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border, rgba(128, 128, 128, 0.12));
+}
+#${PANE_ID} .cs-mono {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 11px;
+  color: var(--muted-foreground, #71717a);
+  word-break: break-all;
+}
+#${PANE_ID} .cs-savebar {
+  position: sticky;
+  bottom: 12px;
+  margin-top: 14px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--card, var(--background, #ffffff));
+  border: 1px solid var(--primary, #2563eb);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+#${PANE_ID} .cs-toast {
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  background: var(--foreground, #18181b);
+  color: var(--background, #ffffff);
+}
+#${PANE_ID} .cs-toast.err {
+  background: var(--error, #dc2626);
+  color: #ffffff;
+}
+@media (max-width: 640px) {
+  #${PANE_ID} .cs-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #${PANE_ID} .cs-action-grid { grid-template-columns: 1fr; }
+}
+`;
+
+  function ensureStyle() {
+    let style = document.getElementById(STYLE_ID);
+    if (!style) {
+      style = document.createElement('style');
+      style.id = STYLE_ID;
+      style.textContent = MODAL_CSS;
+      (document.head || document.documentElement).appendChild(style);
+    }
+  }
+
+  function createSvgTerminalIcon() {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', '13');
+    svg.setAttribute('height', '13');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.6');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.style.opacity = '0.85';
+    svg.style.flexShrink = '0';
+
+    const poly = document.createElementNS(ns, 'polyline');
+    poly.setAttribute('points', '2.5 5 6.5 8 2.5 11');
+    svg.appendChild(poly);
+
+    const line = document.createElementNS(ns, 'line');
+    line.setAttribute('x1', '8');
+    line.setAttribute('y1', '11');
+    line.setAttribute('x2', '13.5');
+    line.setAttribute('y2', '11');
+    svg.appendChild(line);
+    return svg;
+  }
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function showToast(msg, isErr = false) {
+    state.toastMsg = String(msg || '');
+    state.toastErr = Boolean(isErr);
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      state.toastMsg = '';
+      renderPane();
+    }, isErr ? 5000 : 3200);
+    renderPane();
+  }
+
+  // ---------- Data Loading & Actions ----------
+  async function loadState(preserveDraft = true) {
+    const reply = await bridgeCall('get_state', {});
+    if (state.disposed) return;
+    if (!reply || !reply.ok || !reply.data) {
+      state.configError = (reply && reply.data && reply.data.error) || t('errBridge');
+      renderPane();
+      return;
+    }
+    const data = reply.data;
+    const hadDirty = preserveDraft && isDirty();
+    state.projects = Array.isArray(data.projects) ? data.projects : [];
+    state.status = data.status || null;
+    state.summary = data.summary || null;
+    state.configPath = data.config_path || '';
+    state.configError =
+      data.config_parse_error ||
+      (data.status && data.status.raw && data.status.raw.config_error) ||
+      '';
+    state.serverConfig = deepClone(data.config);
+    if (!hadDirty || !state.draft) {
+      state.draft = deepClone(data.config);
+    }
+    renderNavLabel();
+    renderPane();
+  }
+
+  async function loadImported() {
+    const reply = await bridgeCall('get_imported', {
+      query: state.histQuery,
+      state: state.histState === 'all' ? '' : state.histState,
+      limit: 120,
+      offset: 0,
+    });
+    if (state.disposed || !reply || !reply.ok || !reply.data) return;
+    state.importedItems = Array.isArray(reply.data.items) ? reply.data.items : [];
+    state.importedFiltered = Number(reply.data.filtered || 0);
+    if (reply.data.counts) {
+      state.summary = Object.assign({}, state.summary || {}, reply.data.counts);
+    }
+    renderPane();
+  }
+
+  async function saveConfig() {
+    if (!state.draft) return false;
+    if (state.draft.project_routing === 'dedicated' && !String(state.draft.dedicated_project_id || '').trim()) {
+      showToast(t('errDedicated'), true);
+      return false;
+    }
+    const rxErr = validateRegexes(state.draft.filters && state.draft.filters.exclude_title_regex);
+    if (rxErr) {
+      showToast(t('errRegex') + rxErr, true);
+      return false;
+    }
+    const reply = await bridgeCall('save_config', state.draft);
+    if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
+      showToast((reply && reply.data && reply.data.error) || t('actionFailed'), true);
+      return false;
+    }
+    state.serverConfig = deepClone(reply.data.config);
+    state.draft = deepClone(reply.data.config);
+    state.configError = '';
+    showToast(t('savedOk'), false);
+    return true;
+  }
+
+  async function resetConfig() {
+    if (!window.confirm(t('resetConfirm'))) return;
+    const reply = await bridgeCall('reset_config', {});
+    if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
+      showToast((reply && reply.data && reply.data.error) || t('actionFailed'), true);
+      return;
+    }
+    state.serverConfig = deepClone(reply.data.config);
+    state.draft = deepClone(reply.data.config);
+    state.configError = '';
+    showToast(t('resetOk'), false);
+  }
+
+  async function runAction(action, extraParams = {}) {
+    if (state.busyAction) return;
+    if (action === 'apply_existing' && isDirty()) {
+      const ok = await saveConfig();
+      if (!ok) return;
+    }
+    state.busyAction = true;
+    showToast(t('actionRunning'), false);
+
+    const params = Object.assign({}, extraParams);
+    if (action === 'apply_sort_to_bottom' && params.sort_to_bottom === undefined) {
+      params.sort_to_bottom = true;
+    }
+    if (action === 'apply_existing' && params.sync_archive === undefined) {
+      params.sync_archive = true;
+    }
+    if (state.draft) {
+      if (action === 'apply_sort_to_bottom' || action === 'apply_existing') {
+        params.sort_to_bottom_years = state.draft.sort_to_bottom_years;
+      }
+      if (action === 'mark_imported_read' || action === 'apply_existing') {
+        params.inbox_auto_resolve = Boolean(state.draft.inbox_auto_resolve);
+      }
+      if (action === 'apply_existing') {
+        params.sort_to_bottom = Boolean(state.draft.sort_to_bottom);
+      }
+    }
+
+    try {
+      const reply = await bridgeCall('dispatch_action', { action, params }, 35000);
+      if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
+        const msg =
+          (reply && reply.data && (reply.data.error || (reply.data.result && reply.data.result.message))) ||
+          t('actionFailed');
+        showToast(`${t('actionFailed')}: ${msg}`, true);
+      } else if (reply.data.pending) {
+        showToast(t('actionQueued'), false);
+      } else {
+        const detail =
+          (reply.data.result && reply.data.result.message) || reply.data.message || action;
+        showToast(`${t('actionDone')}: ${detail}`, false);
+      }
+    } finally {
+      state.busyAction = false;
+      await loadState(true);
+      await loadImported();
+    }
+  }
+
+  // ---------- Form Builders ----------
+  function makeSwitchRow(title, desc, checked, onChange, isSub = false) {
+    const row = el('div', isSub ? 'cs-row cs-row-sub' : 'cs-row');
+    const meta = el('div', 'cs-meta');
+    meta.appendChild(el('span', 'cs-lbl', title));
+    if (desc) meta.appendChild(el('div', 'cs-desc', desc));
+    row.appendChild(meta);
+
+    const label = el('label', 'cs-switch');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = Boolean(checked);
+    input.addEventListener('change', () => onChange(Boolean(input.checked)));
+    label.appendChild(input);
+    label.appendChild(el('span', 'cs-track'));
+    row.appendChild(label);
+    return row;
+  }
+
+  function makeNumberRow(title, desc, value, min, max, step, onChange, isSub = false) {
+    const row = el('div', isSub ? 'cs-row cs-row-sub' : 'cs-row');
+    const meta = el('div', 'cs-meta');
+    meta.appendChild(el('span', 'cs-lbl', title));
+    if (desc) meta.appendChild(el('div', 'cs-desc', desc));
+    row.appendChild(meta);
+
+    const input = el('input', 'cs-input cs-num');
+    input.type = 'number';
+    input.min = String(min);
+    input.max = String(max);
+    input.step = String(step);
+    input.value = String(value);
+    input.addEventListener('change', () => {
+      const parsed = Number(input.value);
+      if (Number.isFinite(parsed)) {
+        const clamped = Math.min(max, Math.max(min, parsed));
+        onChange(clamped);
+      }
+    });
+    row.appendChild(input);
+    return row;
+  }
+
+  function makeTextareaCol(title, values, placeholder, onChange) {
+    const col = el('div', 'cs-col');
+    col.appendChild(el('label', 'cs-lbl', title));
+    const ta = el('textarea', 'cs-textarea');
+    ta.rows = 3;
+    ta.placeholder = placeholder;
+    ta.value = (values || []).join('\n');
+    ta.addEventListener('change', () => onChange(linesToList(ta.value)));
+    col.appendChild(ta);
+    return col;
+  }
+
+  function renderNavLabel() {
+    const btn = document.getElementById(NAV_BTN_ID);
+    if (!btn) return;
+    const lbl = btn.querySelector('.cs-nav-label');
+    const ver = btn.querySelector('.cs-nav-ver');
+    if (lbl) lbl.textContent = t('navLabel');
+    if (ver) ver.textContent = `v${BRIDGE_VERSION}`;
+  }
+
+  function renderPane() {
+    const pane = document.getElementById(PANE_ID);
+    if (!pane || !state.tabOpen) return;
+    const prevScroll = pane.scrollTop;
+    pane.textContent = '';
+
+    const wrap = el('div', 'cs-wrap');
+
+    // Header
+    const hdr = el('div', 'cs-hdr');
+    const hdrLeft = el('div');
+    hdrLeft.appendChild(el('h2', 'cs-title', t('title')));
+    hdrLeft.appendChild(el('p', 'cs-sub', t('subtitle')));
+
+    const badges = el('div', 'cs-badges');
+    const st = state.status || {};
+    const statusBadge = el('span', 'cs-badge');
+    statusBadge.appendChild(el('span', 'cs-dot'));
+    if (st.running && state.serverConfig && state.serverConfig.enabled === false) {
+      statusBadge.classList.add('cs-badge-warn');
+      statusBadge.appendChild(document.createTextNode(t('statusPaused')));
+    } else if (st.running) {
+      statusBadge.classList.add('cs-badge-ok');
+      statusBadge.appendChild(document.createTextNode(t('statusRunning')));
+    } else {
+      statusBadge.appendChild(document.createTextNode(t('statusStopped')));
+    }
+    badges.appendChild(statusBadge);
+    if (st.raw && st.raw.has_ls_env) {
+      badges.appendChild(el('span', 'cs-badge', 'Live Hot-Reload'));
+    }
+    hdrLeft.appendChild(badges);
+    hdr.appendChild(hdrLeft);
+
+    const hdrActions = el('div', 'cs-hdr-actions');
+    const langBtn = el('button', 'cs-btn', state.lang === 'zh' ? 'EN' : '繁中');
+    langBtn.type = 'button';
+    langBtn.addEventListener('click', () => {
+      state.lang = state.lang === 'zh' ? 'en' : 'zh';
+      try {
+        window.localStorage.setItem('cli_sync_modal_lang', state.lang);
+      } catch {
+        // Ignore
+      }
+      renderNavLabel();
+      renderPane();
+    });
+    hdrActions.appendChild(langBtn);
+
+    const refBtn = el('button', 'cs-btn', t('refresh'));
+    refBtn.type = 'button';
+    refBtn.addEventListener('click', () => {
+      loadState(true);
+      loadImported();
+    });
+    hdrActions.appendChild(refBtn);
+
+    const syncBtn = el('button', 'cs-btn cs-btn-primary', t('syncNow'));
+    syncBtn.type = 'button';
+    syncBtn.disabled = state.busyAction;
+    syncBtn.addEventListener('click', () => runAction('sync_now', { force: true }));
+    hdrActions.appendChild(syncBtn);
+    hdr.appendChild(hdrActions);
+    wrap.appendChild(hdr);
+
+    if (state.toastMsg) {
+      wrap.appendChild(el('div', state.toastErr ? 'cs-toast err' : 'cs-toast', state.toastMsg));
+    }
+    if (state.configError) {
+      wrap.appendChild(el('div', 'cs-alert', state.configError));
+    }
+
+    // Stats strip
+    const sum = state.summary || {};
+    const stats = el('div', 'cs-stats');
+    for (const [val, lbl] of [
+      [sum.total_synced ?? '-', t('statSynced')],
+      [sum.active_in_app ?? '-', t('statVisible')],
+      [sum.archived ?? '-', t('statArchived')],
+      [sum.cli_source_dbs ?? '-', t('statCli')],
+    ]) {
+      const card = el('div', 'cs-stat');
+      card.appendChild(el('div', 'cs-stat-val', String(val)));
+      card.appendChild(el('div', 'cs-stat-lbl', lbl));
+      stats.appendChild(card);
+    }
+    wrap.appendChild(stats);
+
+    // Tabs
+    const tabs = el('div', 'cs-tabs');
+    for (const [key, lbl] of [
+      ['general', t('tabGeneral')],
+      ['filters', t('tabFilters')],
+      ['actions', t('tabActions')],
+      ['history', `${t('tabHistory')} (${sum.total_synced ?? 0})`],
+    ]) {
+      const tb = el('button', state.tab === key ? 'cs-tab active' : 'cs-tab', lbl);
+      tb.type = 'button';
+      tb.addEventListener('click', () => {
+        state.tab = key;
+        if (key === 'history') loadImported();
+        renderPane();
+      });
+      tabs.appendChild(tb);
+    }
+    wrap.appendChild(tabs);
+
+    const cfg = state.draft;
+    if (!cfg) {
+      wrap.appendChild(el('div', 'cs-card', 'Loading…'));
+      pane.appendChild(wrap);
+      return;
+    }
+
+    if (state.tab === 'general') {
+      const cMaster = el('div', 'cs-card');
+      cMaster.appendChild(
+        makeSwitchRow(t('masterTitle'), t('masterDesc'), cfg.enabled, (v) => {
+          cfg.enabled = v;
+          renderPane();
+        })
+      );
+      wrap.appendChild(cMaster);
+
+      const cRead = el('div', 'cs-card');
+      cRead.appendChild(el('h3', 'cs-card-title', t('secReadability')));
+      cRead.appendChild(
+        makeSwitchRow(t('autoReadTitle'), t('autoReadDesc'), cfg.auto_mark_read, (v) => {
+          cfg.auto_mark_read = v;
+          renderPane();
+        })
+      );
+      cRead.appendChild(
+        makeSwitchRow(
+          t('inboxResolveTitle'),
+          t('inboxResolveDesc'),
+          cfg.inbox_auto_resolve,
+          (v) => {
+            cfg.inbox_auto_resolve = v;
+            renderPane();
+          },
+          true
+        )
+      );
+      cRead.appendChild(
+        makeSwitchRow(t('sortBottomTitle'), t('sortBottomDesc'), cfg.sort_to_bottom, (v) => {
+          cfg.sort_to_bottom = v;
+          renderPane();
+        })
+      );
+      cRead.appendChild(
+        makeNumberRow(
+          t('sortYearsTitle'),
+          t('sortYearsDesc'),
+          cfg.sort_to_bottom_years,
+          1,
+          25,
+          1,
+          (v) => {
+            cfg.sort_to_bottom_years = Math.round(v);
+            renderPane();
+          },
+          true
+        )
+      );
+      cRead.appendChild(
+        makeSwitchRow(t('archiveTitle'), t('archiveDesc'), cfg.archive_on_import, (v) => {
+          cfg.archive_on_import = v;
+          renderPane();
+        })
+      );
+      wrap.appendChild(cRead);
+
+      const cRoute = el('div', 'cs-card');
+      cRoute.appendChild(el('h3', 'cs-card-title', t('secRouting')));
+
+      const rCol = el('div', 'cs-col');
+      rCol.appendChild(el('label', 'cs-lbl', t('routingTitle')));
+      const rSel = el('select', 'cs-select');
+      for (const [val, lbl] of [
+        ['match', t('routingMatch')],
+        ['standalone', t('routingStandalone')],
+        ['dedicated', t('routingDedicated')],
+        ['keep', t('routingKeep')],
+      ]) {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = lbl;
+        rSel.appendChild(opt);
+      }
+      rSel.value = cfg.project_routing || 'match';
+      rSel.addEventListener('change', () => {
+        cfg.project_routing = rSel.value;
+        renderPane();
+      });
+      rCol.appendChild(rSel);
+      cRoute.appendChild(rCol);
+
+      if (cfg.project_routing === 'match') {
+        cRoute.appendChild(
+          makeSwitchRow(
+            t('fallbackTitle'),
+            t('fallbackDesc'),
+            cfg.fallback_unmatched_to_standalone,
+            (v) => {
+              cfg.fallback_unmatched_to_standalone = v;
+              renderPane();
+            },
+            true
+          )
+        );
+      }
+
+      if (cfg.project_routing === 'dedicated') {
+        const dCol = el('div', 'cs-col cs-row-sub');
+        dCol.appendChild(el('label', 'cs-lbl', t('dedicatedTitle')));
+        const split = el('div', 'cs-split');
+        const pSel = el('select', 'cs-select');
+        const defOpt = document.createElement('option');
+        defOpt.value = '';
+        defOpt.textContent = t('pickProject');
+        pSel.appendChild(defOpt);
+        for (const p of state.projects) {
+          const opt = document.createElement('option');
+          opt.value = p.id;
+          opt.textContent = `${p.name} (${p.id})`;
+          pSel.appendChild(opt);
+        }
+        if (state.projects.some((p) => p.id === cfg.dedicated_project_id)) {
+          pSel.value = cfg.dedicated_project_id;
+        }
+        pSel.addEventListener('change', () => {
+          if (pSel.value) {
+            cfg.dedicated_project_id = pSel.value;
+            renderPane();
+          }
+        });
+        const pInp = el('input', 'cs-input');
+        pInp.type = 'text';
+        pInp.placeholder = 'project-id';
+        pInp.value = cfg.dedicated_project_id || '';
+        pInp.addEventListener('change', () => {
+          cfg.dedicated_project_id = pInp.value.trim();
+          renderPane();
+        });
+        split.appendChild(pSel);
+        split.appendChild(pInp);
+        dCol.appendChild(split);
+        cRoute.appendChild(dCol);
+      }
+
+      const tCol = el('div', 'cs-col');
+      tCol.appendChild(el('label', 'cs-lbl', t('tagsTitle')));
+      const tInp = el('input', 'cs-input');
+      tInp.type = 'text';
+      tInp.placeholder = 'cli-sync';
+      tInp.value = (cfg.import_tags || []).join(', ');
+      tInp.addEventListener('change', () => {
+        cfg.import_tags = commaToList(tInp.value);
+        renderPane();
+      });
+      tCol.appendChild(tInp);
+      tCol.appendChild(el('div', 'cs-desc', t('tagsDesc')));
+      cRoute.appendChild(tCol);
+      wrap.appendChild(cRoute);
+
+      const cEng = el('div', 'cs-card');
+      cEng.appendChild(el('h3', 'cs-card-title', t('secEngine')));
+      cEng.appendChild(
+        makeNumberRow(t('intervalTitle'), t('intervalDesc'), cfg.interval, 0.5, 3600, 0.5, (v) => {
+          cfg.interval = Math.round(v * 100) / 100;
+          renderPane();
+        })
+      );
+      cEng.appendChild(
+        makeSwitchRow(t('copyBrainTitle'), t('copyBrainDesc'), cfg.copy_brain, (v) => {
+          cfg.copy_brain = v;
+          renderPane();
+        })
+      );
+      cEng.appendChild(
+        makeSwitchRow(t('autoTitleTitle'), t('autoTitleDesc'), cfg.auto_title, (v) => {
+          cfg.auto_title = v;
+          renderPane();
+        })
+      );
+      cEng.appendChild(
+        makeSwitchRow(t('hotReloadTitle'), t('hotReloadDesc'), cfg.hot_reload, (v) => {
+          cfg.hot_reload = v;
+          renderPane();
+        })
+      );
+      cEng.appendChild(
+        makeSwitchRow(t('includeActiveTitle'), t('includeActiveDesc'), cfg.include_active, (v) => {
+          cfg.include_active = v;
+          renderPane();
+        })
+      );
+      cEng.appendChild(
+        makeSwitchRow(t('reimportDeletedTitle'), t('reimportDeletedDesc'), cfg.reimport_deleted, (v) => {
+          cfg.reimport_deleted = v;
+          renderPane();
+        })
+      );
+
+      const foot = el('div', 'cs-foot');
+      foot.appendChild(el('span', 'cs-mono', state.configPath));
+      const resetBtn = el('button', 'cs-btn cs-btn-danger', t('resetDefaults'));
+      resetBtn.type = 'button';
+      resetBtn.addEventListener('click', resetConfig);
+      foot.appendChild(resetBtn);
+      cEng.appendChild(foot);
+      wrap.appendChild(cEng);
+    } else if (state.tab === 'filters') {
+      const f = cfg.filters || (cfg.filters = {});
+      const cType = el('div', 'cs-card');
+      cType.appendChild(el('h3', 'cs-card-title', t('secFilterType')));
+      cType.appendChild(
+        makeSwitchRow(t('exclNonIntTitle'), t('exclNonIntDesc'), f.exclude_non_interactive, (v) => {
+          f.exclude_non_interactive = v;
+          if (v && Array.isArray(f.interaction_modes) && f.interaction_modes.length === 1 && f.interaction_modes[0] === 2) {
+            f.interaction_modes = [];
+          }
+          renderPane();
+        })
+      );
+
+      const mCol = el('div', 'cs-col');
+      mCol.appendChild(el('label', 'cs-lbl', t('modeTitle')));
+      const mSel = el('select', 'cs-select');
+      for (const [val, lbl] of [
+        ['all', t('modeAll')],
+        ['interactive', t('modeInteractive')],
+        ['non_interactive', t('modeNonInteractive')],
+      ]) {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = lbl;
+        mSel.appendChild(opt);
+      }
+      const curModes = Array.isArray(f.interaction_modes) ? f.interaction_modes : [];
+      mSel.value =
+        curModes.length === 1 && curModes[0] === 1
+          ? 'interactive'
+          : curModes.length === 1 && curModes[0] === 2
+          ? 'non_interactive'
+          : 'all';
+      mSel.addEventListener('change', () => {
+        if (mSel.value === 'interactive') {
+          f.interaction_modes = [1];
+        } else if (mSel.value === 'non_interactive') {
+          f.interaction_modes = [2];
+          f.exclude_non_interactive = false;
+        } else {
+          f.interaction_modes = [];
+        }
+        renderPane();
+      });
+      mCol.appendChild(mSel);
+      cType.appendChild(mCol);
+
+      cType.appendChild(
+        makeNumberRow(t('minStepsTitle'), t('minStepsDesc'), f.min_steps ?? 1, 0, 10000, 1, (v) => {
+          f.min_steps = Math.round(v);
+          renderPane();
+        })
+      );
+      wrap.appendChild(cType);
+
+      const cRules = el('div', 'cs-card');
+      cRules.appendChild(el('h3', 'cs-card-title', t('secFilterRules')));
+      cRules.appendChild(
+        makeTextareaCol(t('incProjTitle'), f.include_projects, 'project-id', (arr) => {
+          f.include_projects = arr;
+          renderPane();
+        })
+      );
+      cRules.appendChild(
+        makeTextareaCol(t('excProjTitle'), f.exclude_projects, 'project-id', (arr) => {
+          f.exclude_projects = arr;
+          renderPane();
+        })
+      );
+      cRules.appendChild(
+        makeTextareaCol(t('incWsTitle'), f.include_workspace_patterns, '*/projects/*', (arr) => {
+          f.include_workspace_patterns = arr;
+          renderPane();
+        })
+      );
+      cRules.appendChild(
+        makeTextareaCol(t('excWsTitle'), f.exclude_workspace_patterns, '*/tmp/*\n*/scratch/*', (arr) => {
+          f.exclude_workspace_patterns = arr;
+          renderPane();
+        })
+      );
+      cRules.appendChild(
+        makeTextareaCol(t('excRegexTitle'), f.exclude_title_regex, '^\\[test\\]\n^ping$', (arr) => {
+          f.exclude_title_regex = arr;
+          renderPane();
+        })
+      );
+      wrap.appendChild(cRules);
+    } else if (state.tab === 'actions') {
+      const cAct = el('div', 'cs-card');
+      cAct.appendChild(el('h3', 'cs-card-title', t('secActions')));
+      const grid = el('div', 'cs-action-grid');
+
+      const actionSpecs = [
+        ['apply_existing', t('actApplyTitle'), t('actApplyDesc'), t('actApplyBtn'), true, {}],
+        ['hide_imported', t('actHideTitle'), t('actHideDesc'), t('actHideBtn'), false, {}],
+        ['show_imported', t('actShowTitle'), t('actShowDesc'), t('actShowBtn'), false, {}],
+        ['mark_imported_read', t('actReadTitle'), t('actReadDesc'), t('actReadBtn'), false, {}],
+        ['apply_sort_to_bottom', t('actBottomTitle'), t('actBottomDesc'), t('actBottomBtn'), false, { sort_to_bottom: true }],
+        ['restore_timestamps', t('actRestoreTitle'), t('actRestoreDesc'), t('actRestoreBtn'), false, {}],
+        ['sync_now', t('actSyncTitle'), t('actSyncDesc'), t('actSyncBtn'), false, { force: true }],
+      ];
+
+      for (const [act, title, desc, btnLbl, isWide, extra] of actionSpecs) {
+        const card = el('div', isWide ? 'cs-action-card cs-wide' : 'cs-action-card');
+        card.appendChild(el('span', 'cs-lbl', title));
+        card.appendChild(el('div', 'cs-action-desc', desc));
+        const btn = el('button', isWide ? 'cs-btn cs-btn-primary' : 'cs-btn', btnLbl);
+        btn.type = 'button';
+        btn.disabled = state.busyAction;
+        btn.addEventListener('click', () => runAction(act, extra));
+        card.appendChild(btn);
+        grid.appendChild(card);
+      }
+      cAct.appendChild(grid);
+      wrap.appendChild(cAct);
+
+      const cRes = el('div', 'cs-card');
+      cRes.appendChild(el('h3', 'cs-card-title', t('lastActionTitle')));
+      const la = state.status && state.status.raw && state.status.raw.last_action;
+      let summaryText = t('noActionYet');
+      if (la && typeof la === 'object') {
+        const lines = [];
+        if (la.action) lines.push(`action: ${la.action} | status: ${la.status || '-'}`);
+        if (la.completed_at) lines.push(`at: ${la.completed_at}`);
+        if (la.message) lines.push(la.message);
+        summaryText = lines.join('\n') || summaryText;
+      }
+      cRes.appendChild(el('div', 'cs-box', summaryText));
+      wrap.appendChild(cRes);
+    } else if (state.tab === 'history') {
+      const cHist = el('div', 'cs-card');
+      const bar = el('div', 'cs-split');
+      bar.style.marginBottom = '10px';
+
+      const search = el('input', 'cs-input');
+      search.type = 'search';
+      search.placeholder = t('searchPh');
+      search.value = state.histQuery;
+      search.addEventListener('change', () => {
+        state.histQuery = search.value.trim();
+        loadImported();
+      });
+
+      const stSel = el('select', 'cs-select');
+      for (const [v, l] of [
+        ['all', t('histAll')],
+        ['visible', t('histVisible')],
+        ['archived', t('histArchived')],
+        ['deleted', t('histDeleted')],
+      ]) {
+        const opt = document.createElement('option');
+        opt.value = v;
+        opt.textContent = l;
+        stSel.appendChild(opt);
+      }
+      stSel.value = state.histState;
+      stSel.addEventListener('change', () => {
+        state.histState = stSel.value;
+        loadImported();
+      });
+
+      bar.appendChild(search);
+      bar.appendChild(stSel);
+      cHist.appendChild(bar);
+
+      if (!state.importedItems.length) {
+        cHist.appendChild(el('div', 'cs-desc', t('emptyHistory')));
+      } else {
+        for (const item of state.importedItems) {
+          const row = el('div', 'cs-hist-row');
+          const title = el('div', 'cs-hist-title', item.title || t('untitled'));
+          title.title = `CLI: ${item.cli_uuid}\nApp: ${item.app_uuid}`;
+          row.appendChild(title);
+
+          const meta = el('div', 'cs-hist-meta');
+          const stB = el(
+            'span',
+            item.state === 'visible'
+              ? 'cs-badge cs-badge-ok'
+              : item.state === 'archived'
+              ? 'cs-badge cs-badge-warn'
+              : 'cs-badge',
+            item.state === 'visible'
+              ? t('badgeVisible')
+              : item.state === 'archived'
+              ? t('badgeArchived')
+              : t('badgeDeleted')
+          );
+          meta.appendChild(stB);
+          if (item.read_hint) meta.appendChild(el('span', 'cs-badge', t('badgeRead')));
+          if (item.sorted_bottom) meta.appendChild(el('span', 'cs-badge', t('badgeBottom')));
+          meta.appendChild(el('span', '', item.project_label || '-'));
+          meta.appendChild(el('span', '', `${item.steps || 0} ${t('stepsUnit')}`));
+          row.appendChild(meta);
+          cHist.appendChild(row);
+        }
+      }
+      wrap.appendChild(cHist);
+    }
+
+    if (isDirty()) {
+      const saveBar = el('div', 'cs-savebar');
+      saveBar.appendChild(el('span', 'cs-lbl', t('unsaved')));
+      const acts = el('div', 'cs-hdr-actions');
+      const discBtn = el('button', 'cs-btn', t('discard'));
+      discBtn.type = 'button';
+      discBtn.addEventListener('click', () => {
+        if (state.serverConfig) {
+          state.draft = deepClone(state.serverConfig);
+          renderPane();
+        }
+      });
+      const saveBtn = el('button', 'cs-btn cs-btn-primary', t('saveApply'));
+      saveBtn.type = 'button';
+      saveBtn.addEventListener('click', saveConfig);
+      acts.appendChild(discBtn);
+      acts.appendChild(saveBtn);
+      saveBar.appendChild(acts);
+      wrap.appendChild(saveBar);
+    }
+
+    pane.appendChild(wrap);
+    pane.scrollTop = prevScroll;
+  }
+
+  // ---------- Modal Mounting & Coexistence with Native / Third-Party Tabs ----------
+  function setTabOpen(open) {
+    state.tabOpen = Boolean(open);
+    if (state.activeDlg) {
+      if (state.tabOpen) {
+        state.activeDlg.setAttribute(ATTR_OPEN, '1');
+      } else {
+        state.activeDlg.removeAttribute(ATTR_OPEN);
+      }
+    }
+    if (state.tabOpen) {
+      renderPane();
+      loadState(true);
+      loadImported();
+      if (!state.pollTimer) {
+        state.pollTimer = setInterval(() => {
+          if (!state.disposed && state.tabOpen && document.visibilityState === 'visible') {
+            loadState(true);
+          }
+        }, 5000);
+      }
+    } else if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  function tryMountInSettingsModal() {
+    if (state.disposed) return;
+    const sidebar = document.querySelector('[data-testid="settings-sidebar"]');
+    const dlg = sidebar
+      ? sidebar.closest('.settings-modal-container') || sidebar.closest('[role="dialog"]')
+      : null;
+
+    if (!dlg || !sidebar) {
+      if (state.activeDlg) {
+        state.activeDlg = null;
+        if (state.activeSidebar && state.boundSidebarClick) {
+          try {
+            state.activeSidebar.removeEventListener('click', state.boundSidebarClick, true);
+          } catch {
+            // Ignore
+          }
+        }
+        state.activeSidebar = null;
+        state.boundSidebarClick = null;
+        setTabOpen(false);
+      }
+      return;
+    }
+
+    const listRoot = sidebar.firstElementChild;
+    const firstNavGroup =
+      listRoot &&
+      (Array.from(listRoot.children).find(
+        (child) => child.querySelector && child.querySelector('[data-testid^="settings-nav-item-"]')
+      ) ||
+        listRoot.children[1]);
+    const splitRow =
+      sidebar.closest('.relative.flex.w-full.h-full') || dlg.querySelector('.relative.flex.w-full.h-full');
+    const rightPane = splitRow && splitRow.children && splitRow.children[1];
+    if (!firstNavGroup || !rightPane) return;
+
+    ensureStyle();
+    const justMounted = state.activeDlg !== dlg;
+    state.activeDlg = dlg;
+    rightPane.setAttribute(ATTR_RIGHT, '1');
+
+    // Capture-phase click listener ensures clicking ANY native or third-party tab cleanly closes ours
+    if (state.activeSidebar !== sidebar) {
+      if (state.activeSidebar && state.boundSidebarClick) {
+        try {
+          state.activeSidebar.removeEventListener('click', state.boundSidebarClick, true);
+        } catch {
+          // Ignore
+        }
+      }
+      state.activeSidebar = sidebar;
+      state.boundSidebarClick = (ev) => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('button') : null;
+        if (btn && btn.id !== NAV_BTN_ID && state.tabOpen) {
+          setTabOpen(false);
+        }
+      };
+      sidebar.addEventListener('click', state.boundSidebarClick, true);
+    }
+
+    // Add a subtle divider only when no existing plugin divider is present in the nav group
+    const hasOtherDivider = Boolean(firstNavGroup.querySelector('#ag-settings-nav-divider'));
+    let divider = document.getElementById(DIVIDER_ID);
+    if (hasOtherDivider) {
+      if (divider) divider.remove();
+    } else {
+      if (!divider) {
+        divider = document.createElement('div');
+        divider.id = DIVIDER_ID;
+      }
+      if (divider.parentElement !== firstNavGroup) {
+        firstNavGroup.appendChild(divider);
+      }
+    }
+
+    let navWrap = document.getElementById(NAV_WRAP_ID);
+    if (!navWrap) {
+      navWrap = document.createElement('div');
+      navWrap.id = NAV_WRAP_ID;
+      navWrap.className = 'relative group/nav-item';
+
+      const btn = document.createElement('button');
+      btn.id = NAV_BTN_ID;
+      btn.type = 'button';
+      btn.setAttribute('data-testid', 'settings-nav-item-CliSync');
+
+      const left = el('span', 'cs-nav-left');
+      left.appendChild(createSvgTerminalIcon());
+      left.appendChild(el('span', 'cs-nav-label', t('navLabel')));
+      btn.appendChild(left);
+      btn.appendChild(el('span', 'cs-nav-ver', `v${BRIDGE_VERSION}`));
+
+      btn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setTabOpen(true);
+      });
+      navWrap.appendChild(btn);
+    }
+    if (navWrap.parentElement !== firstNavGroup) {
+      firstNavGroup.appendChild(navWrap);
+    }
+
+    let pane = document.getElementById(PANE_ID);
+    if (!pane) {
+      pane = document.createElement('div');
+      pane.id = PANE_ID;
+    }
+    if (pane.parentElement !== rightPane) {
+      rightPane.appendChild(pane);
+    }
+
+    renderNavLabel();
+    if (justMounted && state.tabOpen) {
+      dlg.setAttribute(ATTR_OPEN, '1');
+      renderPane();
+    }
+  }
+
+  function scheduleScan(delayMs) {
+    if (state.disposed || state.scanTimer) return;
+    state.scanTimer = setTimeout(() => {
+      state.scanTimer = null;
+      tryMountInSettingsModal();
+    }, delayMs);
+  }
+
+  const onDocClick = (ev) => {
+    if (state.disposed) return;
+    if (ev.target && ev.target.closest && ev.target.closest('[data-testid="settings-button"]')) {
+      scheduleScan(50);
+      setTimeout(() => {
+        if (!state.disposed) tryMountInSettingsModal();
+      }, 180);
+    }
+  };
+
+  const onKeyDown = (ev) => {
+    if (state.disposed || state.activeDlg || !ev || ev.isComposing || ev.altKey) return;
+    if ((ev.metaKey || ev.ctrlKey) && (ev.key === ',' || ev.code === 'Comma')) {
+      scheduleScan(80);
+      setTimeout(() => {
+        if (!state.disposed) tryMountInSettingsModal();
+      }, 220);
+    }
+  };
+
+  const observer =
+    typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(() => {
+          if (state.disposed) return;
+          if (state.activeDlg) {
+            const navOk = document.getElementById(NAV_WRAP_ID);
+            const paneOk = document.getElementById(PANE_ID);
+            if (!state.activeDlg.isConnected || !navOk || !navOk.isConnected || !paneOk || !paneOk.isConnected) {
+              scheduleScan(60);
+            }
+            return;
+          }
+          if (document.querySelector('[data-testid="settings-sidebar"]')) {
+            scheduleScan(60);
+          }
+        })
+      : null;
+
+  if (observer && document.body) {
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+  document.addEventListener('click', onDocClick, true);
+  window.addEventListener('keydown', onKeyDown, true);
+
+  window.__cliSyncModalVersion = BRIDGE_VERSION;
+  window.__cliSyncModalCleanup = () => {
+    state.disposed = true;
+    if (state.scanTimer) clearTimeout(state.scanTimer);
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    for (const entry of state.pendingReqs.values()) {
+      if (entry && entry.timer) clearTimeout(entry.timer);
+      if (entry && typeof entry.resolve === 'function') {
+        try {
+          entry.resolve({ ok: false, status: 499, data: { ok: false, error: 'Disposed' } });
+        } catch {
+          // Ignore
+        }
+      }
+    }
+    state.pendingReqs.clear();
+    if (observer) observer.disconnect();
+    document.removeEventListener('click', onDocClick, true);
+    window.removeEventListener('keydown', onKeyDown, true);
+    if (state.activeSidebar && state.boundSidebarClick) {
+      try {
+        state.activeSidebar.removeEventListener('click', state.boundSidebarClick, true);
+      } catch {
+        // Ignore
+      }
+    }
+    for (const id of [STYLE_ID, DIVIDER_ID, NAV_WRAP_ID, PANE_ID]) {
+      const node = document.getElementById(id);
+      if (node) node.remove();
+    }
+    document.querySelectorAll(`[${ATTR_OPEN}]`).forEach((n) => n.removeAttribute(ATTR_OPEN));
+    document.querySelectorAll(`[${ATTR_RIGHT}]`).forEach((n) => n.removeAttribute(ATTR_RIGHT));
+    try {
+      delete window.__cliSyncBridgeReply;
+      delete window.__cliSyncModalVersion;
+      delete window.__cliSyncModalCleanup;
+    } catch {
+      window.__cliSyncBridgeReply = null;
+      window.__cliSyncModalVersion = null;
+      window.__cliSyncModalCleanup = null;
+    }
+  };
+
+  tryMountInSettingsModal();
+})();

@@ -1,19 +1,30 @@
 # antigravity-cli-sync
 
-An official-style **Antigravity Sidecar Plugin** that automatically syncs local `agy` CLI conversations into the **Antigravity Desktop App** sidebar and search index — with **zero external dependencies**, **no binary patching**, and **live hot reload (no App restart required)**.
+An **Antigravity Sidecar Plugin** that automatically syncs local `agy` CLI conversations into the **Antigravity Desktop App** sidebar and search index — with **zero external dependencies**, **no binary patching**, **live hot reload**, **sidebar readability controls**, and a built-in **Settings UI**.
 
 ## Features
 
-- **Automatic Background Sync (Sidecar)**: Managed directly by Antigravity App — starts and stops with the App, with automatic restart on failure.
-- **Instant Live Hot Reload**: Uses the sidecar's inherited local `product.v1.ConversationService` endpoint to load newly synced conversations directly into the running App sidebar and full-text search without restarting.
-- **Atomic Hot-Replace for Continued CLI Sessions**: When you resume a CLI conversation and add more turns, the sidecar atomically loads a fresh snapshot with all new steps while preserving any `title`, `starred`, `pinned`, `archived`, `tags`, or `conversationGroupId` set in the App, then cleans up the stale snapshot.
-- **Automatic Project Mapping**: Normalizes Windows/POSIX `file://` workspace URIs so CLI sessions created under `default-cli-project` automatically appear under your matching Antigravity App project.
-- **Smart Auto-Titles**: Preserves existing CLI titles and synthesizes readable `[CLI · <folder>] <preview>` titles for non-interactive (`-p`) sessions.
+- **Automatic Background Sync (`sync` Sidecar)**: Managed directly by Antigravity App — starts and stops with the App, hot-reloads `~/.gemini/antigravity/cli_sync_config.json` automatically without restarting, and tolerates malformed JSON safely by keeping the last valid config.
+- **Integrated Settings UI (`settings` Sidecar)**:
+  - **Antigravity Settings Modal Integration (optional, zero binary patching)**: When Antigravity App runs with a local loopback DevTools port (CDP), the `settings` sidecar automatically mounts a **CLI Sync** tab inside the native **Settings** dialog sidebar — styled to match the App theme and coexisting cleanly with other custom Settings tabs. When no CDP port is active, it stays completely silent without errors (disable with `--no-settings-modal` or `AGY_DISABLE_SETTINGS_MODAL=1`; override port with `AGY_CDP_URL` / `AGY_CDP_PORT`).
+  - **Native Sidecar Aux Pane & Standalone Browser**: Always available via `sidecar://cli-conversation-sync/settings/` inside Antigravity App or `http://127.0.0.1:8765/` in any local browser. Zero CDN / zero npm build, bilingual (Traditional Chinese / English), strictly loopback-bound with CSRF / Origin / CSP guards.
+- **Two-Layer CLI Conversation Filtering**:
+  - **Pre-import Filters**: Master `enabled` toggle, `exclude_non_interactive` (filters out scripted `-p` / headless sessions), explicit `interaction_modes` (`1` interactive / `2` non-interactive), `min_steps`, `include_projects` / `exclude_projects`, `include_workspace_patterns` / `exclude_workspace_patterns`, and `exclude_title_regex`.
+  - **App-Native Sidebar Organization**: Route CLI chats via `project_routing` (`match`, `standalone` collapsible bottom section, `dedicated` project folder, or `keep`), optionally import as archived (`archive_on_import`), attach `import_tags` (default `["cli-sync"]`), and toggle visibility across all already-imported CLI chats in one click (`--hide-imported` / `--show-imported`).
+- **Configurable Auto Mark-as-Read**:
+  - Enable `auto_mark_read` so newly synced CLI conversations never flood unread badges, with optional `inbox_auto_resolve` to collapse them into Inbox Resolved.
+  - Mark already-imported CLI conversations as read **in place** without changing UUIDs (`--mark-imported-read` or via Settings UI).
+- **Configurable Sort-to-Bottom**:
+  - Enable `sort_to_bottom` (configurable 1–25 year offset, default `10`) to shift timestamps in cloned conversation databases so CLI chats sort below native App conversations across both **Last Updated** and **Last Prompt** views while preserving exact relative ordering among CLI chats.
+  - Source CLI databases in `~/.gemini/antigravity-cli/` are never modified. Apply or revert on existing synced conversations safely via atomic Hot-Replace (`--apply-sort-to-bottom`, `--restore-timestamps`).
+- **Instant Live Hot Reload & Atomic Hot-Replace**:
+  - Uses the sidecar's inherited local `product.v1.ConversationService` endpoint to load new and updated conversations directly into the running App without restarting.
+  - Resumed CLI sessions atomically Hot-Replace their App snapshot while preserving user-set `title`, `starred`, `pinned`, `archived`, `tags`, and `conversationGroupId`.
 - **Safety Guards Built In**:
-  - Non-blocking OS lock probing (`LockFileEx` on Windows / `flock` on macOS & Linux) on `presence/<uuid>.lock` and `-wal` checks to skip actively running CLI sessions.
+  - Non-blocking OS lock probing (`LockFileEx` on Windows / `flock` on macOS & Linux) on `presence/<uuid>.lock` and `-wal` checks to skip active CLI sessions.
   - Crash-safe SQLite online `backup()` API for read snapshots.
-  - **App-side divergence guard**: never overwrites a synced conversation if you opened or continued chatting in it inside the App.
-  - **Respects manual deletion**: deleting a synced conversation inside the App will not cause it to be re-imported (unless `--reimport-deleted` is explicitly passed).
+  - **App-side divergence guard**: never overwrites or Hot-Replaces a synced conversation if you opened or continued chatting in it inside the App.
+  - **Respects manual deletion**: deleting a synced conversation inside the App will not cause it to be re-imported (unless `reimport_deleted` / `--reimport-deleted` is explicitly enabled).
   - Single-instance lock (`cli_sync_watch.lock`) and per-item atomic state persistence (`cli_import_map.json`).
 
 ## Requirements
@@ -40,48 +51,128 @@ chmod +x ./install.sh
 ./install.sh
 ```
 
-The installer copies the plugin into `~/.gemini/config/plugins/cli-conversation-sync/` and generates `sidecars/sync/sidecar.json` pointing to your resolved Python 3 executable.
+The installer copies the plugin into `~/.gemini/config/plugins/cli-conversation-sync/` (including `scripts/`, `ui/`, `skills/`, and both `sidecars/sync/sidecar.json` and `sidecars/settings/sidecar.json` rendered with your resolved Python 3 executable).
 
-After installing, open **Antigravity App → Plugins** and ensure **CLI Conversation Sync** (and its sidecar) is enabled (restart the App once if the newly added plugin does not appear immediately).
+After installing, open **Antigravity App → Plugins** and ensure **CLI Conversation Sync** (and both its `sync` and `settings` sidecars) is enabled (restart the App once if the newly added plugin or sidecar does not appear immediately).
 
-## Manual CLI Usage
+## Opening the Settings Page
 
-You can also run the sync script directly for dry-runs or selective imports:
+1. **Inside Antigravity App Settings Dialog (Automatic when local CDP is active)**:
+   - Open Antigravity **Settings** (`Ctrl+,` / `Cmd+,`) → click **CLI Sync** in the left navigation menu.
+   - Completely optional and zero-patch: uses loopback CDP only when present, silently backs off otherwise, and cleans up its DOM on sidecar shutdown. Pass `--no-settings-modal` (or set `AGY_DISABLE_SETTINGS_MODAL=1`) to disable, or `AGY_CDP_URL` / `AGY_CDP_PORT` to specify a custom loopback CDP endpoint.
+2. **Inside Antigravity App Aux Pane (Official `sidecar://` Link)**:
+   - Open the native auxiliary sidecar pane via **`sidecar://cli-conversation-sync/settings/`** (or ask your Antigravity agent to open the CLI Conversation Sync settings pane).
+3. **Standalone Local Browser (Fallback)**:
+   ```powershell
+   python "$env:USERPROFILE\.gemini\config\plugins\cli-conversation-sync\scripts\settings_ui.py" --open
+   ```
+   ```bash
+   python3 "$HOME/.gemini/config/plugins/cli-conversation-sync/scripts/settings_ui.py" --open
+   ```
+   Opens on `http://127.0.0.1:8765/` (or pass `--port <N>`). The server binds strictly to loopback (`127.0.0.1`) and enforces per-session CSRF token + same-origin verification on all writes and actions.
+
+## Configuration (`~/.gemini/antigravity/cli_sync_config.json`)
+
+The `sync` sidecar monitors `cli_sync_config.json` automatically and hot-reloads changes on its next cycle (typically within 0.5 seconds). You can edit it through the Settings UI, initialize defaults with `--init-config`, or edit it directly:
+
+```json
+{
+  "schema_version": 1,
+  "enabled": true,
+  "interval": 3.0,
+  "copy_brain": true,
+  "auto_title": true,
+  "hot_reload": true,
+  "auto_mark_read": false,
+  "inbox_auto_resolve": false,
+  "sort_to_bottom": false,
+  "sort_to_bottom_years": 10,
+  "archive_on_import": false,
+  "import_tags": ["cli-sync"],
+  "project_routing": "match",
+  "dedicated_project_id": "",
+  "fallback_unmatched_to_standalone": true,
+  "include_active": false,
+  "reimport_deleted": false,
+  "filters": {
+    "min_steps": 1,
+    "exclude_non_interactive": false,
+    "interaction_modes": [],
+    "include_projects": [],
+    "exclude_projects": [],
+    "include_workspace_patterns": [],
+    "exclude_workspace_patterns": [],
+    "exclude_title_regex": []
+  }
+}
+```
+
+### Configuration Reference
+
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `enabled` | `true` | Master toggle. Set `false` to pause automatic imports without stopping the sidecar. |
+| `interval` | `3.0` | Poll interval in seconds (`0.5`–`3600`). |
+| `copy_brain` | `true` | Incrementally copy `brain/<cli_uuid>` artifacts/logs into `antigravity/brain/<app_uuid>`. |
+| `auto_title` | `true` | Generate `[CLI · <folder>] <preview>` titles for untitled CLI sessions (such as `-p` runs). |
+| `hot_reload` | `true` | Call inherited local `ConversationService` RPCs for instant sidebar & FTS updates. |
+| `auto_mark_read` | `false` | Mark newly imported/updated CLI conversations as read automatically. |
+| `inbox_auto_resolve` | `false` | Also write `inbox_resolved_at` so CLI chats collapse into the Inbox Resolved section. |
+| `sort_to_bottom` | `false` | Shift cloned timestamps backwards so CLI chats sort below native App chats while preserving relative order. |
+| `sort_to_bottom_years` | `10` | Year offset (`1`–`25`) used when `sort_to_bottom` is enabled. |
+| `archive_on_import` | `false` | Import CLI chats as archived (hidden from main sidebar; visible under **Archived Only** or `Ctrl+K`). |
+| `import_tags` | `["cli-sync"]` | Tags written to `annotations.tags` on imported conversations. |
+| `project_routing` | `"match"` | `"match"` (map by workspace URI), `"standalone"` (`outside-of-project` collapsible section), `"dedicated"` (route all to `dedicated_project_id`), or `"keep"`. |
+| `dedicated_project_id` | `""` | Registered App project ID used when `project_routing` is `"dedicated"`. |
+| `fallback_unmatched_to_standalone` | `true` | In `"match"` mode, routes unmatched `default-cli-project` chats to `"outside-of-project"` so they remain visible in the sidebar. |
+| `include_active` | `false` | When `false`, skips CLI sessions holding an active OS lock or `-wal` file. |
+| `reimport_deleted` | `false` | When `false`, never re-imports a conversation whose App clone was manually deleted. |
+| `filters.min_steps` | `1` | Skip sessions with fewer than `N` steps. |
+| `filters.exclude_non_interactive` | `false` | Skip non-interactive (`-p` / headless) CLI sessions. |
+| `filters.interaction_modes` | `[]` | Explicit mode allowlist: `[]` (any), `[1]` (interactive only), or `[2]` (non-interactive only). |
+| `filters.include_projects` / `exclude_projects` | `[]` | Allowlist / denylist matched against project IDs or project display names. |
+| `filters.include_workspace_patterns` / `exclude_workspace_patterns` | `[]` | Case-insensitive `fnmatch` glob or substring rules against normalized workspace paths. |
+| `filters.exclude_title_regex` | `[]` | Case-insensitive regex rules matched against title / preview text. |
+
+## Manual CLI & Batch Actions
 
 ```powershell
 # Preview eligible CLI conversations (read-only)
 python scripts/cli_to_app_sync.py --dry-run
 
-# Import the latest 3 completed CLI conversations once
-python scripts/cli_to_app_sync.py --apply --limit 3 --copy-brain --auto-title
+# Create default config file or inspect merged effective config
+python scripts/cli_to_app_sync.py --init-config
+python scripts/cli_to_app_sync.py --show-config
 
-# Import a specific CLI conversation by UUID
-python scripts/cli_to_app_sync.py --apply --id <cli-conversation-uuid> --copy-brain --auto-title
+# Import with readability options enabled
+python scripts/cli_to_app_sync.py --apply --auto-mark-read --sort-to-bottom --exclude-non-interactive
 
-# Run as a standalone watcher (live hot reload activates automatically when LS env vars are present)
-python scripts/cli_to_app_sync.py --watch --interval 3 --copy-brain --auto-title --hot-reload
+# One-click batch management on already-imported CLI conversations
+python scripts/cli_to_app_sync.py --hide-imported          # Archive all imported CLI chats
+python scripts/cli_to_app_sync.py --show-imported          # Unarchive all imported CLI chats
+python scripts/cli_to_app_sync.py --mark-imported-read     # Mark all imported CLI chats read in place
+python scripts/cli_to_app_sync.py --apply-sort-to-bottom --sort-to-bottom --sort-to-bottom-years 10
+python scripts/cli_to_app_sync.py --restore-timestamps     # Revert sort-to-bottom to original CLI timestamps
+python scripts/cli_to_app_sync.py --apply-existing --sync-archive
 ```
 
-### Useful Flags
+All batch actions accept `--id <cli-uuid>` (repeatable) to target specific conversations.
 
-| Flag | Description |
-| :--- | :--- |
-| `--dry-run` | Preview what would be cloned/updated without modifying any files (default when `--apply`/`--watch` is omitted). |
-| `--apply` | Run a single sync pass and exit. |
-| `--watch` | Run continuously as a background watcher / Antigravity Sidecar. |
-| `--interval <sec>` | Polling interval in `--watch` mode (default: `3.0`). |
-| `--copy-brain` | Incrementally copy `brain/<old_uuid>` logs and artifacts to `antigravity/brain/<app_uuid>`. |
-| `--auto-title` | Generate `annotations/<app_uuid>.pbtxt` titles for untitled CLI sessions (such as `-p` runs). |
-| `--hot-reload` | Use inherited `ANTIGRAVITY_LS_ADDRESS` & `ANTIGRAVITY_CSRF_TOKEN` to live-load new and updated conversations into the running App. |
-| `--min-steps <N>` | Skip empty/trivial sessions with fewer than `N` steps (default: `1`). |
-| `--keep-project` | Keep `default-cli-project` instead of matching workspace URIs to existing App projects. |
-| `--reimport-deleted` | Re-import CLI sessions whose cloned App copy was manually deleted. |
+## State, Action Queue & Logs
 
-## State & Logs
-
+- Hot-reloaded config: `~/.gemini/antigravity/cli_sync_config.json`
+- UI → Sidecar action queue: `~/.gemini/antigravity/cli_sync_action_request.json`
+- Sidecar live status: `~/.gemini/antigravity/cli_sync_status.json`
 - Sync mapping state: `~/.gemini/antigravity/cli_import_map.json`
 - Single-instance lock: `~/.gemini/antigravity/cli_sync_watch.lock`
-- Sidecar logs: `~/.gemini/antigravity/sidecar_data/cli-conversation-sync/sync/logs/sidecar.log`
+- Sync sidecar logs: `~/.gemini/antigravity/sidecar_data/cli-conversation-sync/sync/logs/sidecar.log`
+- Settings sidecar logs: `~/.gemini/antigravity/sidecar_data/cli-conversation-sync/settings/logs/sidecar.log`
+
+## Running Tests
+
+```powershell
+python -m unittest tests/test_cli_to_app_sync.py tests/test_settings_ui.py tests/test_settings_modal_bridge.py -v
+```
 
 ## Disclaimer
 
