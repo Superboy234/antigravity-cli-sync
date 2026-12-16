@@ -707,6 +707,39 @@ body {
   background: color-mix(in srgb, var(--ui-primary) 5%, var(--ui-bg));
 }
 
+.action-danger {
+  border-color: color-mix(in srgb, var(--ui-danger) 35%, var(--ui-border));
+  background: color-mix(in srgb, var(--ui-danger) 4%, var(--ui-bg));
+}
+
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.preset-card {
+  background: var(--ui-bg);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--radius-md);
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+
+.preset-title {
+  font-size: 13px;
+  font-weight: 620;
+}
+
+.preset-desc {
+  font-size: 12px;
+  color: var(--ui-muted);
+  flex: 1 1 auto;
+}
+
 .action-title {
   font-size: 13px;
   font-weight: 620;
@@ -904,7 +937,8 @@ body {
   .stats-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .action-grid {
+  .action-grid,
+  .preset-grid {
     grid-template-columns: 1fr;
   }
   .setting-row {

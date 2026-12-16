@@ -43,7 +43,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 LOOPBACK_HOST = "127.0.0.1"
 DEFAULT_STANDALONE_PORT = 8765
 MAX_REQUEST_BODY_BYTES = 256 * 1024  # 256 KiB
@@ -58,6 +58,9 @@ VALID_ACTIONS = (
     "restore_timestamps",
     "apply_existing",
     "sync_now",
+    "preview_prune",
+    "prune_filtered",
+    "remove_imported",
 )
 
 UUID_LIKE_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
@@ -82,6 +85,7 @@ def default_config() -> Dict[str, Any]:
         "inbox_auto_resolve": False,
         "sort_to_bottom": False,
         "sort_to_bottom_years": 10,
+        "restore_display_timestamps": True,
         "archive_on_import": False,
         "import_tags": ["cli-sync"],
         "project_routing": "match",
@@ -98,6 +102,8 @@ def default_config() -> Dict[str, Any]:
             "include_workspace_patterns": [],
             "exclude_workspace_patterns": [],
             "exclude_title_regex": [],
+            "max_age_days": 0,
+            "max_imported_total": 0,
         },
     }
 
@@ -242,6 +248,7 @@ def validate_and_normalize_config(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
         "auto_mark_read",
         "inbox_auto_resolve",
         "sort_to_bottom",
+        "restore_display_timestamps",
         "archive_on_import",
         "fallback_unmatched_to_standalone",
         "include_active",
@@ -387,6 +394,24 @@ def validate_and_normalize_config(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
                     max_len=256,
                     item_validator=_check_regex,
                 )
+
+            if "max_age_days" in filters_raw:
+                mad = filters_raw["max_age_days"]
+                if isinstance(mad, bool) or not isinstance(mad, int):
+                    errors.append("filters.max_age_days must be an integer between 0 and 3650")
+                elif mad < 0 or mad > 3650:
+                    errors.append("filters.max_age_days must be between 0 and 3650")
+                else:
+                    f_out["max_age_days"] = mad
+
+            if "max_imported_total" in filters_raw:
+                mit = filters_raw["max_imported_total"]
+                if isinstance(mit, bool) or not isinstance(mit, int):
+                    errors.append("filters.max_imported_total must be an integer between 0 and 10000")
+                elif mit < 0 or mit > 10000:
+                    errors.append("filters.max_imported_total must be between 0 and 10000")
+                else:
+                    f_out["max_imported_total"] = mit
 
     return base, errors
 
@@ -655,6 +680,165 @@ class SettingsStore:
         self.sidecar_exec_wait_seconds = max(0.5, float(sidecar_exec_wait_seconds))
         self._action_lock = threading.Lock()
         self._config_lock = threading.Lock()
+        self._src_ts_lock = threading.Lock()
+        self._src_ts_cache: Dict[Tuple[str, int, int], int] = {}
+        self._sync_mod: Any = None
+
+    def _load_sync_module(self) -> Any:
+        """Lazily import sibling cli_to_app_sync module for read-only helpers."""
+        if self._sync_mod is not None:
+            return self._sync_mod
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import cli_to_app_sync as _sync_mod  # type: ignore[import-not-found]
+
+        self._sync_mod = _sync_mod
+        return _sync_mod
+
+    @staticmethod
+    def _parse_iso_ts_sec(raw: Any) -> int:
+        if not isinstance(raw, str) or not raw.strip():
+            return 0
+        try:
+            s = raw.strip()
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            dt = datetime.datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            return max(0, int(dt.timestamp()))
+        except Exception:
+            return 0
+
+    def _resolve_source_ts_readonly(self, cli_uuid: str, entry: Dict[str, Any]) -> int:
+        """Resolve true unshifted source timestamp (Unix seconds) without writing to disk."""
+        recorded = entry.get("source_last_modified_sec")
+        if isinstance(recorded, (int, float)) and not isinstance(recorded, bool) and int(recorded) > 0:
+            return int(recorded)
+
+        src_db = self.cli_data_dir / "conversations" / f"{cli_uuid}.db"
+        fallback_mtime_ns = 0
+        raw_mtime_ns = entry.get("source_mtime_ns")
+        if isinstance(raw_mtime_ns, int) and not isinstance(raw_mtime_ns, bool) and raw_mtime_ns > 0:
+            fallback_mtime_ns = raw_mtime_ns
+
+        if src_db.exists():
+            try:
+                st = src_db.stat()
+                cache_key = (cli_uuid, st.st_mtime_ns, st.st_size)
+                with self._src_ts_lock:
+                    cached = self._src_ts_cache.get(cache_key)
+                if cached is not None:
+                    return cached
+                ts = 0
+                try:
+                    sync_mod = self._load_sync_module()
+                    ts = int(sync_mod.resolve_source_last_modified_sec(src_db, fallback_mtime_ns))
+                except Exception:
+                    ts = int(st.st_mtime)
+                if ts > 0:
+                    with self._src_ts_lock:
+                        if len(self._src_ts_cache) > 4096:
+                            self._src_ts_cache.clear()
+                        self._src_ts_cache[cache_key] = ts
+                    return ts
+            except OSError:
+                pass
+
+        if fallback_mtime_ns > 0:
+            return int(fallback_mtime_ns // 1_000_000_000)
+
+        for key in ("updated_at", "imported_at"):
+            parsed = self._parse_iso_ts_sec(entry.get(key))
+            if parsed > 0:
+                return parsed
+        return 0
+
+    def get_display_timestamps_payload(self) -> Dict[str, Any]:
+        """Return `{app_uuid: true_unix_sec}` map for shifted CLI rows to restore sidebar display."""
+        cfg = self.get_config_payload()["config"]
+        enabled = bool(cfg.get("restore_display_timestamps", True))
+        sort_to_bottom = bool(cfg.get("sort_to_bottom", False))
+        sort_years = int(cfg.get("sort_to_bottom_years", 10) or 10)
+        now_sec = int(time.time())
+
+        ts_map: Dict[str, int] = {}
+        if enabled:
+            imap = self._read_import_map()
+            conv_dir = self.app_data_dir / "conversations"
+            for cli_uuid, entry in imap.items():
+                if not isinstance(entry, dict):
+                    continue
+                if not (entry.get("sort_to_bottom") or entry.get("timestamp_shifted")):
+                    continue
+                app_uuid = str(entry.get("app_uuid") or "").strip()
+                if not app_uuid:
+                    continue
+                if not (conv_dir / f"{app_uuid}.db").exists():
+                    continue
+                src_ts = self._resolve_source_ts_readonly(cli_uuid, entry)
+                if src_ts > 0:
+                    ts_map[app_uuid] = src_ts
+
+        return {
+            "ok": True,
+            "enabled": enabled,
+            "sort_to_bottom": sort_to_bottom,
+            "sort_to_bottom_years": sort_years,
+            "active": bool(enabled and len(ts_map) > 0),
+            "count": len(ts_map),
+            "server_time_sec": now_sec,
+            "map": ts_map,
+        }
+
+    def preview_prune_direct(self, params: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        """Run read-only prune preview locally without blocking the sidecar action queue."""
+        request_id = str(uuid.uuid4())
+        try:
+            sync_mod = self._load_sync_module()
+            cfg = self.get_config_payload()["config"]
+            raw_ids = params.get("ids")
+            wanted_ids = set(raw_ids) if isinstance(raw_ids, list) and raw_ids else None
+            preview = sync_mod.evaluate_prune_candidates(
+                gemini_dir=self.gemini_dir,
+                cfg=cfg,
+                wanted_ids=wanted_ids,
+                include_protected=bool(params.get("include_protected", False)),
+                remove_all=bool(params.get("remove_all", False)),
+            )
+            msg = (
+                f"Preview: {preview['would_prune']} would be removed, "
+                f"{preview['would_keep']} kept ({preview['protected']} protected) "
+                f"out of {preview['total_alive']} imported."
+            )
+            return HTTPStatus.OK, {
+                "ok": True,
+                "via": "direct",
+                "request_id": request_id,
+                "action": "preview_prune",
+                "result": {
+                    "status": "ok",
+                    "message": msg,
+                    "stats": {
+                        "total_alive": preview["total_alive"],
+                        "would_prune": preview["would_prune"],
+                        "would_keep": preview["would_keep"],
+                        "protected": preview["protected"],
+                        "reasons": preview["reasons"],
+                        "protected_reasons": preview["protected_reasons"],
+                    },
+                    "prune_ids": preview["prune_ids"],
+                },
+            }
+        except Exception as exc:
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                "ok": False,
+                "via": "direct",
+                "request_id": request_id,
+                "action": "preview_prune",
+                "error": f"Failed to preview prune: {exc}",
+            }
 
     def get_config_payload(self) -> Dict[str, Any]:
         with self._config_lock:
@@ -912,7 +1096,15 @@ class SettingsStore:
                 elif ids_out:
                     cleaned["ids"] = ids_out
 
-        for bkey in ("sort_to_bottom", "inbox_auto_resolve", "force", "sync_archive"):
+        for bkey in (
+            "sort_to_bottom",
+            "inbox_auto_resolve",
+            "force",
+            "sync_archive",
+            "include_protected",
+            "remove_all",
+            "dry_run",
+        ):
             if bkey in params and params[bkey] is not None:
                 if not isinstance(params[bkey], bool):
                     errors.append(f"params.{bkey} must be a boolean")
@@ -946,6 +1138,9 @@ class SettingsStore:
             "restore_timestamps": ["--restore-timestamps"],
             "apply_existing": ["--apply-existing"],
             "sync_now": ["--apply"],
+            "preview_prune": ["--preview-prune"],
+            "prune_filtered": ["--prune-filtered"],
+            "remove_imported": ["--remove-imported"],
         }
         flags = list(action_flag_map[action])
         if action in ("apply_sort_to_bottom", "apply_existing"):
@@ -957,6 +1152,11 @@ class SettingsStore:
             flags.append("--inbox-auto-resolve" if params["inbox_auto_resolve"] else "--no-inbox-auto-resolve")
         if action == "apply_existing" and params.get("sync_archive"):
             flags.append("--sync-archive")
+        if action in ("preview_prune", "prune_filtered", "remove_imported"):
+            if params.get("include_protected"):
+                flags.append("--include-protected")
+            if params.get("dry_run") and action != "preview_prune":
+                flags.append("--dry-run")
         if action == "sync_now" and params.get("force", True):
             flags.append("--force")
         for cid in params.get("ids", []):
@@ -1023,6 +1223,9 @@ class SettingsStore:
         params, errors = self._validate_action_params(action, raw.get("params"))
         if errors:
             return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "; ".join(errors), "errors": errors}
+
+        if action == "preview_prune":
+            return self.preview_prune_direct(params)
 
         request_id = str(uuid.uuid4())
         req_payload = {
@@ -1420,6 +1623,9 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/config":
             self._send_json(HTTPStatus.OK, self.server.store.get_config_payload())
+            return
+        if path == "/api/display-timestamps":
+            self._send_json(HTTPStatus.OK, self.server.store.get_display_timestamps_payload())
             return
         if path == "/api/imported":
             qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)

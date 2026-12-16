@@ -19,6 +19,14 @@
       tabHistory: '已同步清單',
       masterEnableTitle: '啟用自動背景同步',
       masterEnableDesc: '關閉後 Sidecar 仍會保持待命，但不再自動導入新的 CLI 對話；已同步對話不受影響。',
+      secPresets: '一鍵推薦預設（Quick Presets）',
+      secPresetsDesc: '快速切換兩種零干擾側邊欄排版策略（套用至草稿後請按「儲存並熱套用」）。',
+      presetCleanTitle: '清爽零時間偏移（Standalone）',
+      presetCleanDesc: '全部 CLI 歸入側邊欄最底部可折疊 Standalone 區，零改動時間戳、不佔各專案前 6 筆名額，並自動已讀與濾除 -p 腳本。',
+      presetBottomTitle: '同專案置底＋還原真實時間',
+      presetBottomDesc: '留在原屬專案底部（不搶原生對話置頂），由側邊欄即時把 10y 還原顯示為真實相對時間，並自動已讀與濾除 -p 腳本。',
+      presetApplyBtn: '套用此預設',
+      presetAppliedToast: '已套用預設至草稿，請點擊下方「儲存並熱套用」（或到批次操作套用至既有對話）。',
       secReadability: '側邊欄可讀性與整理',
       secReadabilityDesc: '避免 CLI 紀錄淹沒原生 App 對話，調整即由背景 Sidecar 熱套用。',
       autoMarkReadTitle: '導入時自動標為已讀',
@@ -29,13 +37,15 @@
       sortBottomDesc: '將導入副本的時間戳統一平移至較早年份，完整保留 CLI 對話間的相對新舊順序。',
       sortYearsTitle: '置底時間位移（年）',
       sortYearsDesc: '範圍 1–25 年（預設 10 年）。搭配 App「Last Activity 7/14/21d」篩選亦可快速隱藏沉底 CLI 對話。',
+      restoreDisplayTsTitle: '側邊欄還原真實時間顯示',
+      restoreDisplayTsDesc: '搭配「排序置底」使用：在 App 側邊欄把 10y 還原顯示為真實相對時間（如 5m / 2h / 3d），不影響底層置底排序。',
       archiveImportTitle: '導入後自動封存隱藏（Archived）',
       archiveImportDesc: '主側邊欄完全不顯示新導入的 CLI 對話，隨時可於 App 切至 Archived Only 或 Ctrl+K 檢視。',
       secRouting: '專案歸類與標籤',
       secRoutingDesc: '決定 CLI 對話在 App 側邊欄中要歸入哪個專案分區。',
       routingModeTitle: '專案歸類模式',
       routingMatch: '自動匹配現有 App 專案（match）',
-      routingStandalone: '全部收進底部可折疊 Standalone 區（standalone）',
+      routingStandalone: '全部收進底部可折疊 Standalone 區（standalone · 零時間偏移）',
       routingDedicated: '全部歸入單一指定專案（dedicated）',
       routingKeep: '保留原始 CLI 專案 ID（keep）',
       fallbackStandaloneTitle: '未匹配專案時歸入 Standalone 區',
@@ -70,6 +80,10 @@
       modeNonInteractive: '僅非互動式 -p 會話（mode = 2）',
       minStepsTitle: '最少步驟門檻（min_steps）',
       minStepsDesc: '步驟數小於此值的空白或極短對話將被略過（預設 1）。',
+      maxAgeDaysTitle: '只保留最近 N 天內的對話（max_age_days）',
+      maxAgeDaysDesc: '設為 0 表示不限制；設為 7 / 14 / 30 可避免過舊的 CLI 紀錄進入側邊欄。',
+      maxImportedTotalTitle: '已導入總筆數上限（max_imported_total）',
+      maxImportedTotalDesc: '設為 0 表示不限制；超額時僅保留最新的 N 筆，搭配下方清理按鈕可立即瘦身。',
       secFilterProject: '專案白名單與黑名單',
       secFilterProjectDesc: '依專案 ID 精準限定要同步或略過的專案（白名單非空時僅同步符合項目）。',
       includeProjectsTitle: '僅同步以下專案（include_projects）',
@@ -103,6 +117,17 @@
       actForceSyncTitle: '強制立即同步一次',
       actForceSyncDesc: '立刻掃描並同步最新 CLI 對話（即使已暫停自動同步亦會單次執行）。',
       actForceSyncBtn: '強制執行同步',
+      actPruneTitle: '預覽並清理不符合篩選的已導入副本',
+      actPruneDesc: '先顯示將刪除/保留/受保護數量再確認。僅移除 App 克隆副本，100% 絕不碰原 CLI 紀錄，自動保護星標/釘選/已續聊。',
+      actPruneBtn: '預覽並清理不符合項目',
+      actRemoveAllTitle: '清空全部已導入副本（保護重要對話）',
+      actRemoveAllDesc: '先預覽數量再確認：清空由外掛導入的 App 副本（保留星標/釘選/已續聊），絕不觸碰原 CLI 檔且不會自動重導。',
+      actRemoveAllBtn: '預覽並清空全部副本',
+      pruneNoneFound: '目前沒有符合清理條件的未受保護副本',
+      pruneConfirmHeader: '【安全清理確認（絕不刪除原 CLI 來源檔）】',
+      pruneConfirmStats: '將移除 App 克隆副本：{prune} 筆\n將保留：{keep} 筆（其中受保護跳過：{prot} 筆）\n目前 App 內已導入總數：{total} 筆',
+      pruneConfirmReasons: '篩除原因明細：{reasons}',
+      pruneConfirmAsk: '確定要繼續移除上述 App 克隆副本嗎？',
       secLastAction: '最近執行結果與 Sidecar 狀態',
       noActionYet: '尚未執行任何批次操作。',
       histAll: '全部狀態',
@@ -165,6 +190,14 @@
       tabHistory: 'Synced History',
       masterEnableTitle: 'Enable Automatic Background Sync',
       masterEnableDesc: 'When off, the sidecar stays idle without importing new CLI sessions; existing conversations stay untouched.',
+      secPresets: 'Quick Presets',
+      secPresetsDesc: 'Switch between two clutter-free sidebar strategies (review draft then click Save & Hot-Apply).',
+      presetCleanTitle: 'Clean Zero-Shift (Standalone)',
+      presetCleanDesc: 'Routes all CLI chats into the collapsible Standalone section at the bottom with real timestamps untouched, auto-read, and -p runs filtered out.',
+      presetBottomTitle: 'Project Bottom + Real Time Display',
+      presetBottomDesc: 'Keeps CLI chats at the bottom of their own project while restoring true relative time labels (instead of 10y), with auto-read and -p runs filtered out.',
+      presetApplyBtn: 'Apply Preset',
+      presetAppliedToast: 'Preset applied to draft. Click "Save & Hot-Apply" below (or apply to existing chats in Batch Actions).',
       secReadability: 'Sidebar Readability & Cleanup',
       secReadabilityDesc: 'Keep CLI sessions out of the way of native App chats. Saved changes hot-reload automatically.',
       autoMarkReadTitle: 'Auto Mark as Read on Import',
@@ -175,13 +208,15 @@
       sortBottomDesc: 'Shifts cloned timestamps back by a fixed year offset while preserving relative order among CLI chats.',
       sortYearsTitle: 'Bottom Sort Offset (Years)',
       sortYearsDesc: 'Range 1–25 years (default 10). Works well with the App Last Activity 7/14/21d filter too.',
+      restoreDisplayTsTitle: 'Restore Real Relative Time Labels in Sidebar',
+      restoreDisplayTsDesc: 'Works with Sort to Bottom: replaces 10y labels in the sidebar with true relative ages (e.g. 5m / 2h / 3d) without affecting bottom order.',
       archiveImportTitle: 'Archive (Hide) on Import',
       archiveImportDesc: 'Hides newly imported CLI chats from the main sidebar; always accessible under Archived Only or Ctrl+K.',
       secRouting: 'Project Routing & Tags',
       secRoutingDesc: 'Choose which App project section receives imported CLI conversations.',
       routingModeTitle: 'Project Routing Mode',
       routingMatch: 'Match existing App project (match)',
-      routingStandalone: 'Put all in collapsible Standalone section (standalone)',
+      routingStandalone: 'Collapsible Standalone section at bottom (standalone · zero shift)',
       routingDedicated: 'Route all into one dedicated project (dedicated)',
       routingKeep: 'Keep original CLI project ID (keep)',
       fallbackStandaloneTitle: 'Fallback Unmatched CLI Sessions to Standalone',
@@ -216,6 +251,10 @@
       modeNonInteractive: 'Non-interactive -p only (mode = 2)',
       minStepsTitle: 'Minimum Steps Threshold (min_steps)',
       minStepsDesc: 'Skip empty or trivial sessions with fewer than N steps (default 1).',
+      maxAgeDaysTitle: 'Max Conversation Age in Days (max_age_days)',
+      maxAgeDaysDesc: '0 = unlimited. Set to 7, 14, or 30 to skip older CLI sessions.',
+      maxImportedTotalTitle: 'Max Total Imported Conversations (max_imported_total)',
+      maxImportedTotalDesc: '0 = unlimited. Keeps only the newest N imported conversations.',
       secFilterProject: 'Project Allowlist & Denylist',
       secFilterProjectDesc: 'Restrict or exclude syncing by project ID (when allowlist is non-empty, only listed projects sync).',
       includeProjectsTitle: 'Include Only Projects (include_projects)',
@@ -249,6 +288,17 @@
       actForceSyncTitle: 'Force One-Shot Sync Now',
       actForceSyncDesc: 'Triggers an immediate sync pass even when background auto-sync is paused.',
       actForceSyncBtn: 'Run Sync Now',
+      actPruneTitle: 'Preview & Prune Clones Not Matching Filters',
+      actPruneDesc: 'Previews exact counts before removing anything. Removes App clones only (never touches CLI source DBs) and protects pinned, starred, and diverged chats.',
+      actPruneBtn: 'Preview & Prune Filtered',
+      actRemoveAllTitle: 'Clear All Imported Clones (Keep Protected)',
+      actRemoveAllDesc: 'Previews counts before clearing imported App clones (protects pinned, starred, and diverged chats). Source CLI files stay untouched and will not re-import.',
+      actRemoveAllBtn: 'Preview & Clear All Clones',
+      pruneNoneFound: 'No unprotected imported clones match removal criteria',
+      pruneConfirmHeader: '[Safe Cleanup Confirmation — Original CLI files are NEVER deleted]',
+      pruneConfirmStats: 'App clones to remove: {prune}\nWill keep: {keep} (protected & skipped: {prot})\nTotal currently imported in App: {total}',
+      pruneConfirmReasons: 'Filter breakdown: {reasons}',
+      pruneConfirmAsk: 'Proceed with removing these App clones?',
       secLastAction: 'Last Action Result & Sidecar Status',
       noActionYet: 'No batch action has been run yet.',
       histAll: 'All states',
@@ -589,6 +639,7 @@
       'auto_mark_read',
       'inbox_auto_resolve',
       'sort_to_bottom',
+      'restore_display_timestamps',
       'archive_on_import',
       'fallback_unmatched_to_standalone',
       'copy_brain',
@@ -626,6 +677,8 @@
     const f = cfg.filters;
     $('flt-exclude_non_interactive').checked = Boolean(f.exclude_non_interactive);
     $('flt-min_steps').value = String(f.min_steps);
+    $('flt-max_age_days').value = String(f.max_age_days ?? 0);
+    $('flt-max_imported_total').value = String(f.max_imported_total ?? 0);
 
     const modes = Array.isArray(f.interaction_modes) ? f.interaction_modes : [];
     if (modes.length === 1 && modes[0] === 1) {
@@ -998,10 +1051,106 @@
   // ---------- Batch Actions ----------
   function setActionButtonsDisabled(disabled) {
     document
-      .querySelectorAll('[data-action], [data-sel-action], #btn-sync-now')
+      .querySelectorAll('[data-action], [data-sel-action], #btn-sync-now, #btn-prune-filtered, #btn-remove-imported')
       .forEach((btn) => {
         btn.disabled = disabled;
       });
+  }
+
+  function applyQuickPreset(presetName) {
+    if (!appState.draft) return;
+    if (!appState.draft.filters) appState.draft.filters = {};
+    if (presetName === 'clean_standalone') {
+      appState.draft.project_routing = 'standalone';
+      appState.draft.sort_to_bottom = false;
+      appState.draft.auto_mark_read = true;
+      appState.draft.filters.exclude_non_interactive = true;
+      if (
+        Array.isArray(appState.draft.filters.interaction_modes) &&
+        appState.draft.filters.interaction_modes.length === 1 &&
+        appState.draft.filters.interaction_modes[0] === 2
+      ) {
+        appState.draft.filters.interaction_modes = [];
+      }
+    } else if (presetName === 'project_bottom') {
+      appState.draft.project_routing = 'match';
+      appState.draft.sort_to_bottom = true;
+      appState.draft.restore_display_timestamps = true;
+      appState.draft.auto_mark_read = true;
+      appState.draft.filters.exclude_non_interactive = true;
+      if (
+        Array.isArray(appState.draft.filters.interaction_modes) &&
+        appState.draft.filters.interaction_modes.length === 1 &&
+        appState.draft.filters.interaction_modes[0] === 2
+      ) {
+        appState.draft.filters.interaction_modes = [];
+      }
+    }
+    renderForm();
+    showToast(t('presetAppliedToast'));
+  }
+
+  async function runTwoStepPrune(removeAll) {
+    if (appState.busyAction) return;
+    if (!removeAll && isDirty()) {
+      const savedOk = await saveConfig();
+      if (!savedOk) return;
+    }
+    appState.busyAction = true;
+    setActionButtonsDisabled(true);
+    let previewStats = null;
+    try {
+      const { ok, data } = await apiFetch('/api/action', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'preview_prune',
+          params: removeAll ? { remove_all: true } : {},
+        }),
+      });
+      if (!ok || !data || !data.ok || !data.result || !data.result.stats) {
+        const msg = (data && (data.error || (data.result && data.result.message))) || 'failed';
+        showToast(`${t('actionFailed')}: ${msg}`, true);
+        return;
+      }
+      previewStats = data.result.stats;
+    } catch (err) {
+      showToast(`${t('actionFailed')}: ${err.message}`, true);
+      return;
+    } finally {
+      appState.busyAction = false;
+      setActionButtonsDisabled(false);
+    }
+
+    const wouldPrune = Number(previewStats.would_prune || 0);
+    const wouldKeep = Number(previewStats.would_keep || 0);
+    const prot = Number(previewStats.protected || 0);
+    const total = Number(previewStats.total_alive || 0);
+    if (wouldPrune <= 0) {
+      showToast(`${t('pruneNoneFound')} (${wouldKeep} / ${total}, protected=${prot}).`);
+      return;
+    }
+
+    const reasonPairs = Object.entries(previewStats.reasons || {})
+      .map(([k, v]) => `${k}: ${v}`)
+      .join(', ');
+    const lines = [
+      t('pruneConfirmHeader'),
+      '',
+      t('pruneConfirmStats')
+        .replace('{prune}', String(wouldPrune))
+        .replace('{keep}', String(wouldKeep))
+        .replace('{prot}', String(prot))
+        .replace('{total}', String(total)),
+    ];
+    if (reasonPairs) {
+      lines.push(t('pruneConfirmReasons').replace('{reasons}', reasonPairs));
+    }
+    lines.push('', t('pruneConfirmAsk'));
+    if (!window.confirm(lines.join('\n'))) {
+      return;
+    }
+
+    await runAction(removeAll ? 'remove_imported' : 'prune_filtered', {});
   }
 
   async function runAction(action, extraParams = {}) {
@@ -1111,6 +1260,7 @@
       'auto_mark_read',
       'inbox_auto_resolve',
       'sort_to_bottom',
+      'restore_display_timestamps',
       'archive_on_import',
       'fallback_unmatched_to_standalone',
       'copy_brain',
@@ -1126,6 +1276,10 @@
         updateSaveBar();
       });
     }
+
+    // Quick Presets
+    $('btn-preset-standalone').addEventListener('click', () => applyQuickPreset('clean_standalone'));
+    $('btn-preset-bottom').addEventListener('click', () => applyQuickPreset('project_bottom'));
 
     // Numeric fields
     const syncYears = (val) => {
@@ -1219,6 +1373,22 @@
       updateSaveBar();
     });
 
+    $('flt-max_age_days').addEventListener('change', (e) => {
+      if (!appState.draft) return;
+      const n = Math.min(3650, Math.max(0, Math.round(Number(e.target.value) || 0)));
+      appState.draft.filters.max_age_days = n;
+      $('flt-max_age_days').value = String(n);
+      updateSaveBar();
+    });
+
+    $('flt-max_imported_total').addEventListener('change', (e) => {
+      if (!appState.draft) return;
+      const n = Math.min(10000, Math.max(0, Math.round(Number(e.target.value) || 0)));
+      appState.draft.filters.max_imported_total = n;
+      $('flt-max_imported_total').value = String(n);
+      updateSaveBar();
+    });
+
     // Project allowlist/denylist chips
     const bindProjectList = (field) => {
       const pick = $(`pick-${field}`);
@@ -1293,6 +1463,8 @@
         runAction(action, extra);
       });
     });
+    $('btn-prune-filtered').addEventListener('click', () => runTwoStepPrune(false));
+    $('btn-remove-imported').addEventListener('click', () => runTwoStepPrune(true));
 
     // History filter & selection
     let searchDebounce = null;

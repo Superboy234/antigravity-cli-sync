@@ -420,6 +420,30 @@ class MockCDPBridgeIntegrationTests(unittest.TestCase):
             self.assertEqual(len(mock.bridge_replies), 3)
             self.assertFalse(mock.bridge_replies[2]["ok"])
             self.assertEqual(mock.bridge_replies[2]["status"], 400)
+
+            # 4) get_display_timestamps over CDP binding RPC
+            (self.app_dir / "conversations" / "app-b1.db").write_bytes(b"db")
+            (self.app_dir / "cli_import_map.json").write_text(
+                json.dumps(
+                    {
+                        "cli-b1": {
+                            "app_uuid": "app-b1",
+                            "sort_to_bottom": True,
+                            "source_last_modified_sec": 1796811111,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mock.send_binding_event({"id": "req-4", "method": "get_display_timestamps", "payload": {}})
+            deadline = time.monotonic() + 3.0
+            while len(mock.bridge_replies) < 4 and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertEqual(len(mock.bridge_replies), 4)
+            r4 = mock.bridge_replies[3]
+            self.assertTrue(r4["ok"])
+            self.assertTrue(r4["data"]["enabled"])
+            self.assertEqual(r4["data"]["map"], {"app-b1": 1796811111})
         finally:
             bridge.stop()
             self.assertTrue(mock.cleanup_called.wait(timeout=2.0))
@@ -476,6 +500,15 @@ class MockCDPBridgeIntegrationTests(unittest.TestCase):
             "new Function",
         ):
             self.assertNotIn(forbidden, src, f"Unsafe DOM/JS sink found: {forbidden}")
+        for required_symbol in (
+            "get_display_timestamps",
+            "formatRelativeTime",
+            "restoreAllSidebarTimestamps",
+            "preview_prune",
+            "prune_filtered",
+            "remove_imported",
+        ):
+            self.assertIn(required_symbol, src, f"Missing expected v1.2 feature symbol: {required_symbol}")
 
 
 if __name__ == "__main__":

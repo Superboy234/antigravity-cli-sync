@@ -88,6 +88,25 @@
 
         <div class="card">
           <div class="card-head">
+            <h2 data-i18n="secPresets">一鍵推薦預設（Quick Presets）</h2>
+            <p class="card-sub" data-i18n="secPresetsDesc">快速切換兩種零干擾側邊欄排版策略（套用至草稿後請按「儲存並熱套用」）。</p>
+          </div>
+          <div class="preset-grid">
+            <div class="preset-card">
+              <div class="preset-title" data-i18n="presetCleanTitle">清爽零時間偏移（Standalone）</div>
+              <div class="preset-desc" data-i18n="presetCleanDesc">全部 CLI 歸入側邊欄最底部可折疊 Standalone 區，零改動時間戳、不佔各專案前 6 筆名額，並自動已讀與濾除 -p 腳本。</div>
+              <button type="button" id="btn-preset-standalone" class="btn btn-secondary btn-sm" data-i18n="presetApplyBtn">套用此預設</button>
+            </div>
+            <div class="preset-card">
+              <div class="preset-title" data-i18n="presetBottomTitle">同專案置底＋還原真實時間</div>
+              <div class="preset-desc" data-i18n="presetBottomDesc">留在原屬專案底部（不搶原生對話置頂），由側邊欄即時把 10y 還原顯示為真實相對時間，並自動已讀與濾除 -p 腳本。</div>
+              <button type="button" id="btn-preset-bottom" class="btn btn-secondary btn-sm" data-i18n="presetApplyBtn">套用此預設</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
             <h2 data-i18n="secReadability">側邊欄可讀性與整理</h2>
             <p class="card-sub" data-i18n="secReadabilityDesc">避免 CLI 紀錄淹沒原生 App 對話，調整即由背景 Sidecar 熱套用。</p>
           </div>
@@ -137,6 +156,17 @@
               </div>
             </div>
 
+            <div class="setting-row setting-sub">
+              <div class="field-meta">
+                <label class="field-title" for="cfg-restore_display_timestamps" data-i18n="restoreDisplayTsTitle">側邊欄還原真實時間顯示</label>
+                <div class="field-desc" data-i18n="restoreDisplayTsDesc">搭配「排序置底」使用：在 App 側邊欄把 10y 還原顯示為真實相對時間（如 5m / 2h / 3d），不影響底層置底排序。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="cfg-restore_display_timestamps">
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+
             <div class="setting-row">
               <div class="field-meta">
                 <label class="field-title" for="cfg-archive_on_import" data-i18n="archiveImportTitle">導入後自動封存隱藏（Archived）</label>
@@ -161,7 +191,7 @@
               <label class="field-title" for="cfg-project_routing" data-i18n="routingModeTitle">專案歸類模式</label>
               <select id="cfg-project_routing" class="select">
                 <option value="match" data-i18n="routingMatch">自動匹配現有 App 專案（match）</option>
-                <option value="standalone" data-i18n="routingStandalone">全部收進底部可折疊 Standalone 區（standalone）</option>
+                <option value="standalone" data-i18n="routingStandalone">全部收進底部可折疊 Standalone 區（standalone · 零時間偏移）</option>
                 <option value="dedicated" data-i18n="routingDedicated">全部歸入單一指定專案（dedicated）</option>
                 <option value="keep" data-i18n="routingKeep">保留原始 CLI 專案 ID（keep）</option>
               </select>
@@ -315,6 +345,22 @@
               </div>
               <input type="number" id="flt-min_steps" min="0" max="10000" step="1" class="input input-num">
             </div>
+
+            <div class="setting-row">
+              <div class="field-meta">
+                <label class="field-title" for="flt-max_age_days" data-i18n="maxAgeDaysTitle">只保留最近 N 天內的對話（max_age_days）</label>
+                <div class="field-desc" data-i18n="maxAgeDaysDesc">設為 0 表示不限制；設為 7 / 14 / 30 可避免過舊的 CLI 紀錄進入側邊欄。</div>
+              </div>
+              <input type="number" id="flt-max_age_days" min="0" max="3650" step="1" class="input input-num">
+            </div>
+
+            <div class="setting-row">
+              <div class="field-meta">
+                <label class="field-title" for="flt-max_imported_total" data-i18n="maxImportedTotalTitle">已導入總筆數上限（max_imported_total）</label>
+                <div class="field-desc" data-i18n="maxImportedTotalDesc">設為 0 表示不限制；超額時僅保留最新的 N 筆，搭配下方清理按鈕可立即瘦身。</div>
+              </div>
+              <input type="number" id="flt-max_imported_total" min="0" max="10000" step="1" class="input input-num">
+            </div>
           </div>
         </div>
 
@@ -423,6 +469,18 @@
               <div class="action-title" data-i18n="actForceSyncTitle">強制立即同步一次</div>
               <div class="action-desc" data-i18n="actForceSyncDesc">立刻掃描並同步最新 CLI 對話（即使已暫停自動同步亦會單次執行）。</div>
               <button type="button" class="btn btn-secondary btn-sm" data-action="sync_now" data-force="1" data-i18n="actForceSyncBtn">強制執行同步</button>
+            </div>
+
+            <div class="action-card action-danger">
+              <div class="action-title" data-i18n="actPruneTitle">預覽並清理不符合篩選的已導入副本</div>
+              <div class="action-desc" data-i18n="actPruneDesc">先顯示將刪除/保留/受保護數量再確認。僅移除 App 克隆副本，100% 絕不碰原 CLI 紀錄，自動保護星標/釘選/已續聊。</div>
+              <button type="button" id="btn-prune-filtered" class="btn btn-danger-ghost btn-sm" data-i18n="actPruneBtn">預覽並清理不符合項目</button>
+            </div>
+
+            <div class="action-card action-danger">
+              <div class="action-title" data-i18n="actRemoveAllTitle">清空全部已導入副本（保護重要對話）</div>
+              <div class="action-desc" data-i18n="actRemoveAllDesc">先預覽數量再確認：清空由外掛導入的 App 副本（保留星標/釘選/已續聊），絕不觸碰原 CLI 檔且不會自動重導。</div>
+              <button type="button" id="btn-remove-imported" class="btn btn-danger-ghost btn-sm" data-i18n="actRemoveAllBtn">預覽並清空全部副本</button>
             </div>
           </div>
         </div>

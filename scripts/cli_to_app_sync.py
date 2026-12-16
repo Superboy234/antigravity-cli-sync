@@ -94,6 +94,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "inbox_auto_resolve": False,
     "sort_to_bottom": False,
     "sort_to_bottom_years": DEFAULT_SORT_TO_BOTTOM_YEARS,
+    "restore_display_timestamps": True,
     "archive_on_import": False,
     "import_tags": ["cli-sync"],
     "project_routing": "match",
@@ -105,6 +106,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "min_steps": 1,
         "exclude_non_interactive": False,
         "interaction_modes": [],
+        "max_age_days": 0,
+        "max_imported_total": 0,
         "include_projects": [],
         "exclude_projects": [],
         "include_workspace_patterns": [],
@@ -193,6 +196,7 @@ def normalize_config(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
         "auto_mark_read",
         "inbox_auto_resolve",
         "sort_to_bottom",
+        "restore_display_timestamps",
         "archive_on_import",
         "fallback_unmatched_to_standalone",
         "include_active",
@@ -254,6 +258,20 @@ def normalize_config(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
                     fcfg["min_steps"] = v
                 else:
                     warnings.append("'filters.min_steps' must be a non-negative integer; using default")
+
+            if "max_age_days" in raw_filters:
+                v = raw_filters["max_age_days"]
+                if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 3650:
+                    fcfg["max_age_days"] = v
+                else:
+                    warnings.append("'filters.max_age_days' must be an integer in [0, 3650]; using default")
+
+            if "max_imported_total" in raw_filters:
+                v = raw_filters["max_imported_total"]
+                if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 10000:
+                    fcfg["max_imported_total"] = v
+                else:
+                    warnings.append("'filters.max_imported_total' must be an integer in [0, 10000]; using default")
 
             if "exclude_non_interactive" in raw_filters:
                 v = raw_filters["exclude_non_interactive"]
@@ -417,6 +435,7 @@ def merge_cli_overrides(base_cfg: Dict[str, Any], args: argparse.Namespace) -> D
         "inbox_auto_resolve",
         "sort_to_bottom",
         "sort_to_bottom_years",
+        "restore_display_timestamps",
         "archive_on_import",
         "project_routing",
         "dedicated_project_id",
@@ -440,6 +459,10 @@ def merge_cli_overrides(base_cfg: Dict[str, Any], args: argparse.Namespace) -> D
 
     if getattr(args, "min_steps", None) is not None:
         fcfg["min_steps"] = max(0, int(args.min_steps))
+    if getattr(args, "max_age_days", None) is not None:
+        fcfg["max_age_days"] = max(0, min(3650, int(args.max_age_days)))
+    if getattr(args, "max_imported_total", None) is not None:
+        fcfg["max_imported_total"] = max(0, min(10000, int(args.max_imported_total)))
     if getattr(args, "exclude_non_interactive", None) is not None:
         fcfg["exclude_non_interactive"] = bool(args.exclude_non_interactive)
 
@@ -623,6 +646,8 @@ def evaluate_filters(
     target_proj: Optional[str],
     project_names: Dict[str, str],
     title_candidates: Sequence[str],
+    source_ts_sec: int = 0,
+    now_sec: Optional[int] = None,
 ) -> Optional[str]:
     """Return None if conversation passes all filters, or a short reason string if excluded."""
     min_steps = int(filters_cfg.get("min_steps", 1))
@@ -636,6 +661,12 @@ def evaluate_filters(
     if allowed_modes:
         if interaction_mode is None or interaction_mode not in allowed_modes:
             return "interaction_mode"
+
+    max_age_days = int(filters_cfg.get("max_age_days", 0) or 0)
+    if max_age_days > 0 and source_ts_sec > 0:
+        cur_now = int(time.time()) if now_sec is None else int(now_sec)
+        if (cur_now - int(source_ts_sec)) > max_age_days * 86400:
+            return "max_age"
 
     norm_paths = [p for p in (normalize_uri_to_path(u) for u in uris) if p]
 
@@ -1736,6 +1767,191 @@ def save_import_map(map_path: Path, import_map: Dict[str, dict]) -> None:
     _atomic_write_json(map_path, import_map)
 
 
+def resolve_source_last_modified_sec(src_db: Path, fallback_mtime_ns: int = 0) -> int:
+    """Read true unshifted source timestamp (Unix seconds) from a CLI conversation DB."""
+    ts = read_db_max_timestamp(src_db) if src_db.exists() else 0
+    if ts > 0:
+        return int(ts)
+    if fallback_mtime_ns > 0:
+        return int(fallback_mtime_ns // 1_000_000_000)
+    try:
+        if src_db.exists():
+            return int(src_db.stat().st_mtime)
+    except OSError:
+        pass
+    return 0
+
+
+def _detect_protected_reason(app_dir: Path, app_uuid: str, rec: Dict[str, Any]) -> Optional[str]:
+    """Return protection reason if an App clone was modified, opened, pinned, or starred by the user."""
+    if is_conversation_locked(app_dir / "presence", app_uuid):
+        return "locked"
+    app_db = app_dir / "conversations" / f"{app_uuid}.db"
+    prev_steps = int(rec.get("steps") or 0)
+    app_steps = count_steps_readonly(app_db)
+    if app_steps is not None and app_steps > prev_steps:
+        return "diverged"
+    ann = read_pbtxt_metadata(app_dir / "annotations" / f"{app_uuid}.pbtxt")
+    if ann.get("pinned"):
+        return "pinned"
+    if ann.get("starred"):
+        return "starred"
+    return None
+
+
+def _remove_app_clone(app_dir: Path, app_uuid: str, *, ls_available: bool) -> Tuple[bool, bool]:
+    """Remove only the cloned App conversation files (never touches CLI source DBs).
+
+    Returns `(removed_ok, hot_deleted)`.
+    """
+    hot_deleted = False
+    if ls_available:
+        ok, _ = delete_app_conversation(app_uuid)
+        if ok:
+            hot_deleted = True
+
+    app_db = app_dir / "conversations" / f"{app_uuid}.db"
+    for p in (
+        app_db,
+        Path(str(app_db) + "-wal"),
+        Path(str(app_db) + "-shm"),
+        app_dir / "annotations" / f"{app_uuid}.pbtxt",
+    ):
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            return False, hot_deleted
+
+    brain_dir = app_dir / "brain" / app_uuid
+    if brain_dir.exists():
+        shutil.rmtree(brain_dir, ignore_errors=True)
+    return (not app_db.exists()), hot_deleted
+
+
+def evaluate_prune_candidates(
+    *,
+    gemini_dir: Path,
+    cfg: Dict[str, Any],
+    wanted_ids: Optional[Set[str]] = None,
+    include_protected: bool = False,
+    remove_all: bool = False,
+    now_sec: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Read-only evaluation of which imported App clones would be pruned or protected."""
+    app_dir = gemini_dir / "antigravity"
+    cli_dir = gemini_dir / "antigravity-cli"
+    map_path = app_dir / IMPORT_MAP_FILENAME
+    import_map = load_import_map(map_path)
+    filters_cfg = cfg.get("filters") or default_config()["filters"]
+    cur_now = int(time.time()) if now_sec is None else int(now_sec)
+
+    project_names = load_project_name_map(gemini_dir / "config" / "projects")
+    previews = load_cli_previews(cli_dir / "conversation_summaries.db")
+
+    alive_entries: List[Tuple[str, Dict[str, Any], int, Optional[str]]] = []
+    # (cli_uuid, rec, source_ts_sec, filter_reason_or_None)
+    for old_uuid, rec in import_map.items():
+        if wanted_ids is not None and old_uuid not in wanted_ids:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        app_uuid = str(rec.get("app_uuid") or "").strip()
+        if not app_uuid:
+            continue
+        app_db = app_dir / "conversations" / f"{app_uuid}.db"
+        if not app_db.exists():
+            continue
+
+        src_db = cli_dir / "conversations" / f"{old_uuid}.db"
+        steps = int(rec.get("steps") or 0)
+        mode = rec.get("interaction_mode")
+        uris: List[str] = []
+        orig_proj = rec.get("orig_project_id")
+        target_proj = rec.get("target_project_id")
+        if src_db.exists():
+            try:
+                s_steps, s_proj, s_uris, s_mode, _ = inspect_conv_db(src_db)
+                steps = max(steps, s_steps)
+                orig_proj = s_proj
+                uris = s_uris
+                if mode is None:
+                    mode = s_mode
+            except Exception:
+                pass
+
+        src_ts = int(rec.get("source_last_modified_sec") or 0)
+        if src_ts <= 0:
+            src_ts = resolve_source_last_modified_sec(src_db, int(rec.get("source_mtime_ns") or 0))
+            if src_ts <= 0 and not rec.get("sort_to_bottom"):
+                src_ts = resolve_source_last_modified_sec(app_db, int(rec.get("app_mtime_ns") or 0))
+
+        reason: Optional[str] = "remove_all" if remove_all else None
+        if not remove_all:
+            p_title, p_prev = previews.get(old_uuid, ("", ""))
+            app_title = read_title_from_pbtxt(app_dir / "annotations" / f"{app_uuid}.pbtxt") or ""
+            rec_title = str(rec.get("title") or "")
+            reason = evaluate_filters(
+                filters_cfg=filters_cfg,
+                steps=steps,
+                interaction_mode=mode,
+                uris=uris,
+                orig_proj=orig_proj,
+                target_proj=target_proj,
+                project_names=project_names,
+                title_candidates=(p_title, p_prev, app_title, rec_title),
+                source_ts_sec=src_ts,
+                now_sec=cur_now,
+            )
+
+        alive_entries.append((old_uuid, rec, src_ts, reason))
+
+    # Apply max_imported_total across items that passed all other filters (newest kept)
+    max_total = int(filters_cfg.get("max_imported_total", 0) or 0)
+    passing = [item for item in alive_entries if item[3] is None]
+    overflow_ids: Set[str] = set()
+    if not remove_all and max_total > 0 and len(passing) > max_total:
+        passing_sorted = sorted(passing, key=lambda x: (x[2], x[0]), reverse=True)
+        for item in passing_sorted[max_total:]:
+            overflow_ids.add(item[0])
+
+    prune_ids: List[str] = []
+    protected_ids: List[str] = []
+    protected_reasons: Dict[str, int] = {}
+    reasons_count: Dict[str, int] = {}
+    kept_count = 0
+
+    for old_uuid, rec, _src_ts, reason in alive_entries:
+        eff_reason = reason
+        if eff_reason is None and old_uuid in overflow_ids:
+            eff_reason = "max_imported_total"
+        if eff_reason is None:
+            kept_count += 1
+            continue
+
+        app_uuid = str(rec.get("app_uuid") or "")
+        prot = _detect_protected_reason(app_dir, app_uuid, rec)
+        if prot and not include_protected:
+            protected_ids.append(old_uuid)
+            protected_reasons[prot] = protected_reasons.get(prot, 0) + 1
+            kept_count += 1
+            continue
+
+        prune_ids.append(old_uuid)
+        reasons_count[eff_reason] = reasons_count.get(eff_reason, 0) + 1
+
+    return {
+        "total_alive": len(alive_entries),
+        "would_prune": len(prune_ids),
+        "would_keep": kept_count,
+        "protected": len(protected_ids),
+        "reasons": reasons_count,
+        "protected_reasons": protected_reasons,
+        "prune_ids": prune_ids,
+        "protected_ids": protected_ids,
+    }
+
+
 def run_batch_action(
     *,
     action: str,
@@ -1755,6 +1971,9 @@ def run_batch_action(
     - `restore_timestamps`: alias for `apply_sort_to_bottom` with `sort_to_bottom=False`.
     - `apply_existing`: reconcile existing imported conversations with current settings
       (sort_to_bottom, project_routing, auto_mark_read, inbox_auto_resolve, archive_on_import).
+    - `preview_prune`: read-only count of App clones that `prune_filtered` would remove/keep/protect.
+    - `prune_filtered`: safely remove App clones that no longer match current filters (never touches CLI DBs).
+    - `remove_imported`: safely remove all (or specified) App clones while protecting diverged/pinned/starred.
     """
     params = dict(params or {})
     app_dir = gemini_dir / "antigravity"
@@ -1765,6 +1984,96 @@ def run_batch_action(
 
     raw_ids = params.get("ids")
     wanted_ids: Optional[Set[str]] = set(raw_ids) if isinstance(raw_ids, list) and raw_ids else None
+    include_protected = bool(params.get("include_protected", False))
+
+    if action == "preview_prune":
+        preview = evaluate_prune_candidates(
+            gemini_dir=gemini_dir,
+            cfg=cfg,
+            wanted_ids=wanted_ids,
+            include_protected=include_protected,
+            remove_all=bool(params.get("remove_all", False)),
+        )
+        msg = (
+            f"Preview: {preview['would_prune']} would be removed, "
+            f"{preview['would_keep']} kept ({preview['protected']} protected) "
+            f"out of {preview['total_alive']} imported."
+        )
+        return {
+            "status": "ok",
+            "message": msg,
+            "stats": {
+                "total_alive": preview["total_alive"],
+                "would_prune": preview["would_prune"],
+                "would_keep": preview["would_keep"],
+                "protected": preview["protected"],
+                "reasons": preview["reasons"],
+                "protected_reasons": preview["protected_reasons"],
+            },
+            "prune_ids": preview["prune_ids"],
+        }
+
+    if action in ("prune_filtered", "remove_imported"):
+        remove_all = action == "remove_imported"
+        plan = evaluate_prune_candidates(
+            gemini_dir=gemini_dir,
+            cfg=cfg,
+            wanted_ids=wanted_ids,
+            include_protected=include_protected,
+            remove_all=remove_all,
+        )
+        dry_only = bool(params.get("dry_run", False))
+        p_stats: Dict[str, Any] = {
+            "total_alive": plan["total_alive"],
+            "removed": 0,
+            "hot_deleted": 0,
+            "kept": plan["would_keep"],
+            "protected": plan["protected"],
+            "errors": 0,
+            "reasons": plan["reasons"],
+        }
+        if dry_only:
+            msg = (
+                f"Dry-run '{action}': would remove {plan['would_prune']}, "
+                f"keep {plan['would_keep']} (protected={plan['protected']})."
+            )
+            print(f"[ACTION] {msg}", flush=True)
+            return {"status": "ok", "message": msg, "stats": p_stats, "prune_ids": plan["prune_ids"]}
+
+        import_map = load_import_map(map_path)
+        for old_uuid in plan["prune_ids"]:
+            rec = import_map.get(old_uuid)
+            if not isinstance(rec, dict):
+                continue
+            app_uuid = str(rec.get("app_uuid") or "").strip()
+            if not app_uuid:
+                continue
+            ok, hot_del = _remove_app_clone(app_dir, app_uuid, ls_available=ls_available)
+            if ok:
+                p_stats["removed"] += 1
+                if hot_del:
+                    p_stats["hot_deleted"] += 1
+                if action == "prune_filtered":
+                    import_map.pop(old_uuid, None)
+                else:
+                    # Keep tombstone entry so watch daemon respects manual removal unless reimport_deleted=true
+                    rec["removed_at"] = _now_utc_iso()
+                    rec["updated_at"] = rec["removed_at"]
+                save_import_map(map_path, import_map)
+            else:
+                p_stats["errors"] += 1
+
+        msg = (
+            f"Action '{action}' done: removed={p_stats['removed']}, "
+            f"hot_deleted={p_stats['hot_deleted']}, kept={p_stats['kept']}, "
+            f"protected={p_stats['protected']}, errors={p_stats['errors']}"
+        )
+        print(f"[ACTION] {msg}", flush=True)
+        return {
+            "status": "ok" if p_stats["errors"] == 0 else "error",
+            "message": msg,
+            "stats": p_stats,
+        }
 
     stats: Dict[str, int] = {
         "processed": 0,
@@ -2013,6 +2322,7 @@ def run_batch_action(
                     rec["steps"] = steps_now
                     rec["source_mtime_ns"] = src_stat.st_mtime_ns
                     rec["source_size"] = src_stat.st_size
+                    rec["source_last_modified_sec"] = resolve_source_last_modified_sec(src_db, src_stat.st_mtime_ns)
                     rec["app_mtime_ns"] = app_mtime_ns
                     rec["orig_project_id"] = orig_proj_now
                     rec["target_project_id"] = new_target_proj
@@ -2222,6 +2532,17 @@ def run_sync_pass(
             previews = load_cli_previews(cli_dir / "conversation_summaries.db")
         return projects, project_names, previews
 
+    max_age_days = int(filters_cfg.get("max_age_days", 0) or 0)
+    max_imported_total = int(filters_cfg.get("max_imported_total", 0) or 0)
+    now_sec = int(time.time())
+    alive_imported_count = sum(
+        1
+        for rec in import_map.values()
+        if isinstance(rec, dict)
+        and rec.get("app_uuid")
+        and (app_dir / "conversations" / f"{rec['app_uuid']}.db").exists()
+    )
+
     processed = 0
     for db_path, src_mtime_ns, src_size in db_entries:
         old_uuid = db_path.stem
@@ -2248,6 +2569,11 @@ def run_sync_pass(
                     stats["skipped_unchanged"] += 1
                     continue
                 is_update = True
+
+        # Cap total alive imported conversations when filters.max_imported_total > 0
+        if not is_update and max_imported_total > 0 and alive_imported_count >= max_imported_total:
+            stats["skipped_filtered"] += 1
+            continue
 
         # Check CLI active lock / WAL before touching SQLite
         has_wal = Path(str(db_path) + "-wal").exists()
@@ -2318,6 +2644,9 @@ def run_sync_pass(
         src_ann = cli_dir / "annotations" / f"{old_uuid}.pbtxt"
         candidate_title = compose_title(src_ann, title_hint, uris, eff_auto_title) or ""
 
+        src_last_mod_sec = (
+            resolve_source_last_modified_sec(db_path, src_mtime_ns) if max_age_days > 0 else 0
+        )
         filter_reason = evaluate_filters(
             filters_cfg=filters_cfg,
             steps=steps,
@@ -2327,6 +2656,8 @@ def run_sync_pass(
             target_proj=target_proj,
             project_names=proj_name_map,
             title_candidates=(title, preview, candidate_title),
+            source_ts_sec=src_last_mod_sec,
+            now_sec=now_sec,
         )
         if filter_reason is not None:
             if filter_reason == "min_steps":
@@ -2430,6 +2761,9 @@ def run_sync_pass(
                 )
                 continue
 
+            if src_last_mod_sec <= 0:
+                src_last_mod_sec = resolve_source_last_modified_sec(db_path, src_mtime_ns)
+
             now_iso = _now_utc_iso()
             import_map[old_uuid] = {
                 "app_uuid": app_uuid,
@@ -2437,6 +2771,7 @@ def run_sync_pass(
                 "steps": steps,
                 "source_mtime_ns": src_mtime_ns,
                 "source_size": src_size,
+                "source_last_modified_sec": src_last_mod_sec,
                 "app_mtime_ns": app_mtime_ns,
                 "orig_project_id": orig_proj,
                 "target_project_id": target_proj,
@@ -2455,6 +2790,8 @@ def run_sync_pass(
 
             verb = "HOT-REPLACED" if hot_replace_ok else ("UPDATED" if is_update else "CLONED")
             stats["updated" if is_update else "created"] += 1
+            if not is_update:
+                alive_imported_count += 1
             flags_note = ""
             if eff_auto_mark_read:
                 flags_note += " | read"
@@ -2470,6 +2807,8 @@ def run_sync_pass(
         else:
             verb = "WOULD UPDATE" if is_update else "WOULD CLONE"
             stats["updated" if is_update else "created"] += 1
+            if not is_update:
+                alive_imported_count += 1
             print(
                 f"[{verb}] {old_uuid[:8]}.. | steps={steps} | mode={mode} | "
                 f"proj={matched_label} | bottom={eff_sort_to_bottom} | "
@@ -2625,6 +2964,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="When used with --apply-existing, also apply archive_on_import state to existing imported conversations",
     )
+    parser.add_argument(
+        "--preview-prune",
+        action="store_true",
+        help="Preview which already-imported App clones would be removed by --prune-filtered without deleting anything",
+    )
+    parser.add_argument(
+        "--prune-filtered",
+        action="store_true",
+        help="Safely remove already-imported App clones that do not match current filters (never touches CLI source DBs)",
+    )
+    parser.add_argument(
+        "--remove-imported",
+        action="store_true",
+        help="Safely remove all (or --id specified) App clones while protecting diverged/pinned/starred chats",
+    )
+    parser.add_argument(
+        "--include-protected",
+        action="store_true",
+        help="Allow --prune-filtered / --remove-imported to also remove diverged, pinned, or starred App clones",
+    )
 
     # Core sync options (None = inherit from config/defaults)
     parser.add_argument(
@@ -2644,6 +3003,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Skip conversations with fewer than N steps (default from config: 1)",
+    )
+    parser.add_argument(
+        "--max-age-days",
+        type=int,
+        default=None,
+        help="Only import CLI conversations modified within the last N days (0 = no limit)",
+    )
+    parser.add_argument(
+        "--max-imported-total",
+        type=int,
+        default=None,
+        help="Cap total alive imported CLI conversations in App (0 = no limit)",
     )
     parser.add_argument(
         "--limit",
@@ -2733,6 +3104,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=f"Year offset for --sort-to-bottom ({MIN_SORT_YEARS}..{MAX_SORT_YEARS}, default: {DEFAULT_SORT_TO_BOTTOM_YEARS})",
+    )
+    parser.add_argument(
+        "--restore-display-timestamps",
+        dest="restore_display_timestamps",
+        action="store_true",
+        default=None,
+        help="Restore real relative timestamps in App sidebar UI while sort_to_bottom keeps CLI chats at the bottom",
+    )
+    parser.add_argument(
+        "--no-restore-display-timestamps",
+        dest="restore_display_timestamps",
+        action="store_false",
+        default=None,
+        help="Do not restore displayed relative timestamps in App sidebar UI",
     )
     parser.add_argument(
         "--archive-on-import",
@@ -2884,6 +3269,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         (args.apply_sort_to_bottom, "apply_sort_to_bottom"),
         (args.restore_timestamps, "restore_timestamps"),
         (args.apply_existing, "apply_existing"),
+        (args.preview_prune, "preview_prune"),
+        (args.prune_filtered, "prune_filtered"),
+        (args.remove_imported, "remove_imported"),
     ]
     selected_actions = [name for flag, name in batch_flags if flag]
     if selected_actions:
@@ -2894,12 +3282,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 act_params["ids"] = list(wanted)
             if act == "apply_existing" and args.sync_archive:
                 act_params["sync_archive"] = True
+            if act in ("preview_prune", "prune_filtered", "remove_imported"):
+                if args.include_protected:
+                    act_params["include_protected"] = True
+                if args.dry_run and act != "preview_prune":
+                    act_params["dry_run"] = True
             res = run_batch_action(
                 action=act,
                 gemini_dir=args.gemini_dir,
                 cfg=eff_cfg,
                 params=act_params or None,
             )
+            if act == "preview_prune":
+                print(json.dumps(res, indent=2, ensure_ascii=False))
             if res.get("status") != "ok":
                 exit_code = 1
         return exit_code

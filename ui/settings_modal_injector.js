@@ -45,6 +45,13 @@
       statusStopped: '同步服務未執行',
       masterTitle: '啟用自動背景同步',
       masterDesc: '關閉後 Sidecar 維持待命，不再自動導入新 CLI 對話；已同步對話不受影響。',
+      secPresets: '一鍵推薦預設（Quick Presets）',
+      presetCleanTitle: '清爽零時間偏移（Standalone）',
+      presetCleanDesc: '全部 CLI 歸入底部可折疊 Standalone 區，零改時間戳、不佔各專案前 6 筆名額，自動已讀並濾除 -p 腳本。',
+      presetBottomTitle: '同專案置底＋還原真實時間',
+      presetBottomDesc: '留在原屬專案底部，由側邊欄即時把 10y 還原為真實相對時間，自動已讀並濾除 -p 腳本。',
+      presetApplyBtn: '套用此預設',
+      presetApplied: '已套用預設至草稿，請點擊下方「儲存並熱套用」（或到批次操作套用至既有對話）。',
       secReadability: '側邊欄可讀性與整理',
       autoReadTitle: '導入時自動標為已讀',
       autoReadDesc: '新導入或更新的 CLI 對話不顯示未讀標記。',
@@ -54,12 +61,14 @@
       sortBottomDesc: '統一平移導入副本的時間戳，完整保留 CLI 對話間的相對順序。',
       sortYearsTitle: '置底時間位移（年）',
       sortYearsDesc: '範圍 1–25 年（預設 10 年），絕不修改來源 CLI 資料庫。',
+      restoreDisplayTsTitle: '側邊欄還原真實時間顯示',
+      restoreDisplayTsDesc: '搭配排序置底使用：將側邊欄的 10y 顯示還原為真實相對時間（如 5m / 2h / 3d），零改動底層排序。',
       archiveTitle: '導入後自動封存隱藏（Archived）',
       archiveDesc: '主側邊欄不顯示新導入的 CLI 對話，隨時可於 Archived Only 或 Ctrl+K 檢視。',
       secRouting: '專案歸類與標籤',
       routingTitle: '專案歸類模式',
       routingMatch: '自動匹配現有 App 專案（match）',
-      routingStandalone: '全部收進底部可折疊 Standalone 區（standalone）',
+      routingStandalone: '全部收進底部可折疊 Standalone 區（standalone · 零時間偏移）',
       routingDedicated: '全部歸入單一指定專案（dedicated）',
       routingKeep: '保留原始 CLI 專案 ID（keep）',
       fallbackTitle: '未匹配專案時歸入 Standalone 區',
@@ -91,6 +100,10 @@
       modeNonInteractive: '僅非互動式 -p 會話（mode = 2）',
       minStepsTitle: '最少步驟門檻（min_steps）',
       minStepsDesc: '步驟數低於此值的空白或極短對話將被略過（預設 1）。',
+      maxAgeDaysTitle: '只保留最近 N 天內的對話（max_age_days）',
+      maxAgeDaysDesc: '設為 0 表示不限制；設為 7 / 14 / 30 可避免過舊的 CLI 紀錄進入側邊欄。',
+      maxImportedTotalTitle: '已導入總筆數上限（max_imported_total）',
+      maxImportedTotalDesc: '設為 0 表示不限制；超額時僅保留最新的 N 筆。',
       secFilterRules: '專案、工作區與標題過濾規則',
       incProjTitle: '專案白名單（每行一個 ID 或名稱）',
       excProjTitle: '專案黑名單（每行一個 ID 或名稱）',
@@ -119,6 +132,17 @@
       actSyncTitle: '強制立即同步一次',
       actSyncDesc: '立即掃描同步最新 CLI 對話（即使暫停自動同步仍單次執行）。',
       actSyncBtn: '強制同步',
+      actPruneTitle: '預覽並清理不符合篩選的已導入副本',
+      actPruneDesc: '先預覽數字再確認：僅刪 App 克隆副本，絕不碰原 CLI 來源檔；自動保護星標/釘選/已續聊。',
+      actPruneBtn: '預覽並清理不符合項目',
+      actRemoveAllTitle: '清空全部已導入副本（保護重要對話）',
+      actRemoveAllDesc: '先預覽數字再確認：清空由外掛導入的 App 副本（保留星標/釘選/已續聊），絕不碰原 CLI 檔且不自動重導。',
+      actRemoveAllBtn: '預覽並清空全部副本',
+      pruneNoneFound: '目前沒有符合清理條件的未受保護副本',
+      pruneConfirmHeader: '【安全清理確認（絕不刪除原 CLI 來源檔）】',
+      pruneConfirmStats: '將移除 App 克隆副本：{prune} 筆\n將保留：{keep} 筆（其中受保護跳過：{prot} 筆）\n目前 App 內已導入總數：{total} 筆',
+      pruneConfirmReasons: '篩除原因明細：{reasons}',
+      pruneConfirmAsk: '確定要繼續移除上述 App 克隆副本嗎？',
       lastActionTitle: '最近執行結果',
       noActionYet: '尚未執行任何批次操作。',
       searchPh: '搜尋標題、UUID、專案…',
@@ -167,6 +191,13 @@
       statusStopped: 'Sidecar Stopped',
       masterTitle: 'Enable Automatic Background Sync',
       masterDesc: 'When off, the sidecar stays idle without importing new CLI chats; existing chats stay untouched.',
+      secPresets: 'Quick Presets',
+      presetCleanTitle: 'Clean Zero-Shift (Standalone)',
+      presetCleanDesc: 'Routes all CLI chats to the collapsible bottom Standalone section with real timestamps untouched, auto-read, and -p runs excluded.',
+      presetBottomTitle: 'Project Bottom + Real Time Display',
+      presetBottomDesc: 'Keeps CLI chats at the bottom of their project while restoring real relative time labels (replacing 10y), with auto-read and -p runs excluded.',
+      presetApplyBtn: 'Apply Preset',
+      presetApplied: 'Preset applied to draft. Click "Save & Hot-Apply" below (or apply to existing chats in Batch Actions).',
       secReadability: 'Sidebar Readability & Cleanup',
       autoReadTitle: 'Auto Mark as Read on Import',
       autoReadDesc: 'Newly imported or updated CLI chats will not trigger unread badges.',
@@ -176,12 +207,14 @@
       sortBottomDesc: 'Shifts cloned timestamps backwards while preserving exact relative order among CLI chats.',
       sortYearsTitle: 'Bottom Sort Offset (Years)',
       sortYearsDesc: 'Range 1–25 years (default 10). Source CLI databases are never modified.',
+      restoreDisplayTsTitle: 'Restore Real Relative Time Labels in Sidebar',
+      restoreDisplayTsDesc: 'Works with Sort to Bottom: restores 10y labels in the sidebar back to real relative ages (5m / 2h / 3d) without changing bottom order.',
       archiveTitle: 'Archive (Hide) on Import',
       archiveDesc: 'Hides newly imported CLI chats from the main sidebar; always available in Archived Only or Ctrl+K.',
       secRouting: 'Project Routing & Tags',
       routingTitle: 'Project Routing Mode',
       routingMatch: 'Match existing App project (match)',
-      routingStandalone: 'Collapsible Standalone section (standalone)',
+      routingStandalone: 'Collapsible Standalone section at bottom (standalone · zero shift)',
       routingDedicated: 'Single dedicated project (dedicated)',
       routingKeep: 'Keep original CLI project ID (keep)',
       fallbackTitle: 'Fallback Unmatched CLI Sessions to Standalone',
@@ -213,6 +246,10 @@
       modeNonInteractive: 'Non-interactive -p only (mode = 2)',
       minStepsTitle: 'Minimum Steps Threshold (min_steps)',
       minStepsDesc: 'Skip empty or trivial sessions with fewer than N steps (default 1).',
+      maxAgeDaysTitle: 'Max Conversation Age in Days (max_age_days)',
+      maxAgeDaysDesc: '0 = unlimited. Set to 7, 14, or 30 to skip older CLI sessions.',
+      maxImportedTotalTitle: 'Max Total Imported Conversations (max_imported_total)',
+      maxImportedTotalDesc: '0 = unlimited. Keeps only the newest N imported conversations.',
       secFilterRules: 'Project, Workspace & Title Rules',
       incProjTitle: 'Include Projects (one ID or name per line)',
       excProjTitle: 'Exclude Projects (one ID or name per line)',
@@ -241,6 +278,17 @@
       actSyncTitle: 'Force One-Shot Sync Now',
       actSyncDesc: 'Runs a single sync pass immediately even when auto-sync is paused.',
       actSyncBtn: 'Run Sync Now',
+      actPruneTitle: 'Preview & Prune Clones Not Matching Filters',
+      actPruneDesc: 'Previews exact counts before removing anything. Deletes App clones only (never touches CLI source DBs) and protects pinned, starred, and diverged chats.',
+      actPruneBtn: 'Preview & Prune Filtered',
+      actRemoveAllTitle: 'Clear All Imported Clones (Keep Protected)',
+      actRemoveAllDesc: 'Previews counts before clearing imported App clones (protects pinned, starred, and diverged chats). Source CLI files stay untouched and will not re-import.',
+      actRemoveAllBtn: 'Preview & Clear All Clones',
+      pruneNoneFound: 'No unprotected imported clones match removal criteria',
+      pruneConfirmHeader: '[Safe Cleanup Confirmation — Original CLI files are NEVER deleted]',
+      pruneConfirmStats: 'App clones to remove: {prune}\nWill keep: {keep} (protected & skipped: {prot})\nTotal currently imported in App: {total}',
+      pruneConfirmReasons: 'Filter breakdown: {reasons}',
+      pruneConfirmAsk: 'Proceed with removing these App clones?',
       lastActionTitle: 'Last Action Result',
       noActionYet: 'No batch action has been run yet.',
       searchPh: 'Search title, UUID, project…',
@@ -314,6 +362,15 @@
     pollTimer: null,
     reqSeq: 0,
     pendingReqs: new Map(),
+    tsEnabled: true,
+    tsSortToBottom: false,
+    tsMap: {},
+    tsSyncTimer: null,
+    tsTickTimer: null,
+    sidebarApplyTimer: null,
+    sidebarEl: null,
+    sidebarObserver: null,
+    applyingTimestamps: false,
   };
 
   const t = (key) => (I18N[state.lang] && I18N[state.lang][key]) || I18N.en[key] || key;
@@ -774,6 +831,24 @@
   grid-column: 1 / -1;
   border-color: var(--primary, #2563eb);
 }
+#${PANE_ID} .cs-action-card.cs-danger {
+  border-color: rgba(220, 38, 38, 0.35);
+}
+#${PANE_ID} .cs-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+#${PANE_ID} .cs-preset-card {
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.16));
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+  background: var(--background, transparent);
+}
 #${PANE_ID} .cs-action-desc {
   font-size: 12px;
   color: var(--muted-foreground, #71717a);
@@ -858,7 +933,7 @@
 }
 @media (max-width: 640px) {
   #${PANE_ID} .cs-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  #${PANE_ID} .cs-action-grid { grid-template-columns: 1fr; }
+  #${PANE_ID} .cs-action-grid, #${PANE_ID} .cs-preset-grid { grid-template-columns: 1fr; }
 }
 `;
 
@@ -981,6 +1056,7 @@
     state.draft = deepClone(reply.data.config);
     state.configError = '';
     showToast(t('savedOk'), false);
+    refreshDisplayTimestamps();
     return true;
   }
 
@@ -995,6 +1071,102 @@
     state.draft = deepClone(reply.data.config);
     state.configError = '';
     showToast(t('resetOk'), false);
+    refreshDisplayTimestamps();
+  }
+
+  function applyQuickPreset(presetName) {
+    if (!state.draft) return;
+    if (!state.draft.filters) state.draft.filters = {};
+    if (presetName === 'clean_standalone') {
+      state.draft.project_routing = 'standalone';
+      state.draft.sort_to_bottom = false;
+      state.draft.auto_mark_read = true;
+      state.draft.filters.exclude_non_interactive = true;
+      if (
+        Array.isArray(state.draft.filters.interaction_modes) &&
+        state.draft.filters.interaction_modes.length === 1 &&
+        state.draft.filters.interaction_modes[0] === 2
+      ) {
+        state.draft.filters.interaction_modes = [];
+      }
+    } else if (presetName === 'project_bottom') {
+      state.draft.project_routing = 'match';
+      state.draft.sort_to_bottom = true;
+      state.draft.restore_display_timestamps = true;
+      state.draft.auto_mark_read = true;
+      state.draft.filters.exclude_non_interactive = true;
+      if (
+        Array.isArray(state.draft.filters.interaction_modes) &&
+        state.draft.filters.interaction_modes.length === 1 &&
+        state.draft.filters.interaction_modes[0] === 2
+      ) {
+        state.draft.filters.interaction_modes = [];
+      }
+    }
+    showToast(t('presetApplied'), false);
+  }
+
+  async function runTwoStepPrune(removeAll) {
+    if (state.busyAction) return;
+    if (!removeAll && isDirty()) {
+      const ok = await saveConfig();
+      if (!ok) return;
+    }
+    state.busyAction = true;
+    renderPane();
+    let previewStats = null;
+    try {
+      const reply = await bridgeCall(
+        'dispatch_action',
+        {
+          action: 'preview_prune',
+          params: removeAll ? { remove_all: true } : {},
+        },
+        20000
+      );
+      if (!reply || !reply.ok || !reply.data || !reply.data.ok || !reply.data.result || !reply.data.result.stats) {
+        const msg =
+          (reply && reply.data && (reply.data.error || (reply.data.result && reply.data.result.message))) ||
+          t('actionFailed');
+        showToast(`${t('actionFailed')}: ${msg}`, true);
+        return;
+      }
+      previewStats = reply.data.result.stats;
+    } finally {
+      state.busyAction = false;
+      renderPane();
+    }
+
+    const wouldPrune = Number(previewStats.would_prune || 0);
+    const wouldKeep = Number(previewStats.would_keep || 0);
+    const prot = Number(previewStats.protected || 0);
+    const total = Number(previewStats.total_alive || 0);
+    if (wouldPrune <= 0) {
+      showToast(`${t('pruneNoneFound')} (${wouldKeep} / ${total}, protected=${prot}).`, false);
+      return;
+    }
+
+    const reasonPairs = Object.entries(previewStats.reasons || {})
+      .map(([k, v]) => `${k}: ${v}`)
+      .join(', ');
+    const lines = [
+      t('pruneConfirmHeader'),
+      '',
+      t('pruneConfirmStats')
+        .replace('{prune}', String(wouldPrune))
+        .replace('{keep}', String(wouldKeep))
+        .replace('{prot}', String(prot))
+        .replace('{total}', String(total)),
+    ];
+    if (reasonPairs) {
+      lines.push(t('pruneConfirmReasons').replace('{reasons}', reasonPairs));
+    }
+    lines.push('', t('pruneConfirmAsk'));
+    if (!window.confirm(lines.join('\n'))) {
+      return;
+    }
+
+    await runAction(removeAll ? 'remove_imported' : 'prune_filtered', {});
   }
 
   async function runAction(action, extraParams = {}) {
@@ -1043,6 +1215,7 @@
       state.busyAction = false;
       await loadState(true);
       await loadImported();
+      refreshDisplayTimestamps();
     }
   }
 
@@ -1234,6 +1407,25 @@
       );
       wrap.appendChild(cMaster);
 
+      const cPresets = el('div', 'cs-card');
+      cPresets.appendChild(el('h3', 'cs-card-title', t('secPresets')));
+      const pGrid = el('div', 'cs-preset-grid');
+      for (const [presetKey, pTitle, pDesc] of [
+        ['clean_standalone', t('presetCleanTitle'), t('presetCleanDesc')],
+        ['project_bottom', t('presetBottomTitle'), t('presetBottomDesc')],
+      ]) {
+        const pCard = el('div', 'cs-preset-card');
+        pCard.appendChild(el('span', 'cs-lbl', pTitle));
+        pCard.appendChild(el('div', 'cs-action-desc', pDesc));
+        const pBtn = el('button', 'cs-btn', t('presetApplyBtn'));
+        pBtn.type = 'button';
+        pBtn.addEventListener('click', () => applyQuickPreset(presetKey));
+        pCard.appendChild(pBtn);
+        pGrid.appendChild(pCard);
+      }
+      cPresets.appendChild(pGrid);
+      wrap.appendChild(cPresets);
+
       const cRead = el('div', 'cs-card');
       cRead.appendChild(el('h3', 'cs-card-title', t('secReadability')));
       cRead.appendChild(
@@ -1270,6 +1462,18 @@
           1,
           (v) => {
             cfg.sort_to_bottom_years = Math.round(v);
+            renderPane();
+          },
+          true
+        )
+      );
+      cRead.appendChild(
+        makeSwitchRow(
+          t('restoreDisplayTsTitle'),
+          t('restoreDisplayTsDesc'),
+          cfg.restore_display_timestamps !== false,
+          (v) => {
+            cfg.restore_display_timestamps = v;
             renderPane();
           },
           true
@@ -1477,6 +1681,26 @@
           renderPane();
         })
       );
+      cType.appendChild(
+        makeNumberRow(t('maxAgeDaysTitle'), t('maxAgeDaysDesc'), f.max_age_days ?? 0, 0, 3650, 1, (v) => {
+          f.max_age_days = Math.round(v);
+          renderPane();
+        })
+      );
+      cType.appendChild(
+        makeNumberRow(
+          t('maxImportedTotalTitle'),
+          t('maxImportedTotalDesc'),
+          f.max_imported_total ?? 0,
+          0,
+          10000,
+          1,
+          (v) => {
+            f.max_imported_total = Math.round(v);
+            renderPane();
+          }
+        )
+      );
       wrap.appendChild(cType);
 
       const cRules = el('div', 'cs-card');
@@ -1538,6 +1762,22 @@
         card.appendChild(btn);
         grid.appendChild(card);
       }
+
+      for (const [isAll, title, desc, btnLbl] of [
+        [false, t('actPruneTitle'), t('actPruneDesc'), t('actPruneBtn')],
+        [true, t('actRemoveAllTitle'), t('actRemoveAllDesc'), t('actRemoveAllBtn')],
+      ]) {
+        const card = el('div', 'cs-action-card cs-danger');
+        card.appendChild(el('span', 'cs-lbl', title));
+        card.appendChild(el('div', 'cs-action-desc', desc));
+        const btn = el('button', 'cs-btn cs-btn-danger', btnLbl);
+        btn.type = 'button';
+        btn.disabled = state.busyAction;
+        btn.addEventListener('click', () => runTwoStepPrune(isAll));
+        card.appendChild(btn);
+        grid.appendChild(card);
+      }
+
       cAct.appendChild(grid);
       wrap.appendChild(cAct);
 
@@ -1824,10 +2064,189 @@
     }
   };
 
+  // ---------- Sidebar Real Relative Timestamp Restoration (Track B1, zero Redux intrusion) ----------
+  const REL_TIME_RE = /^(?:just now|<\s*1m|\d+\s*(?:s|m|h|d|w|mo|y))$/i;
+
+  function formatRelativeTime(sourceSec, nowSec) {
+    const src = Number(sourceSec);
+    if (!Number.isFinite(src) || src <= 0) return '';
+    const now = Number.isFinite(nowSec) ? nowSec : Math.floor(Date.now() / 1000);
+    const diff = Math.max(0, Math.floor(now - src));
+    if (diff < 60) return 'just now';
+    if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+    if (diff < 86400 * 7) return `${Math.floor(diff / 86400)}d`;
+    if (diff < 86400 * 30) return `${Math.floor(diff / (86400 * 7))}w`;
+    if (diff < 86400 * 365) return `${Math.floor(diff / (86400 * 30))}mo`;
+    return `${Math.floor(diff / (86400 * 365))}y`;
+  }
+
+  function findRowTimeSpan(row) {
+    if (!row || !row.querySelector) return null;
+    const direct = row.querySelector('span.tabular-nums.text-right');
+    if (direct && direct.childElementCount === 0) return direct;
+    const candidates = row.querySelectorAll('span.tabular-nums');
+    for (let i = candidates.length - 1; i >= 0; i -= 1) {
+      const sp = candidates[i];
+      if (!sp || sp.childElementCount > 0) continue;
+      if (sp.dataset.cliSyncRestored === '1') return sp;
+      const txt = (sp.textContent || '').trim();
+      if (REL_TIME_RE.test(txt)) return sp;
+    }
+    return null;
+  }
+
+  function restoreTimeSpan(span, currentCid) {
+    if (!span || span.dataset.cliSyncRestored !== '1') return;
+    const savedCid = span.dataset.cliSyncCid || '';
+    const orig = span.dataset.cliSyncOrigText;
+    const restoredTxt = span.dataset.cliSyncRestoredText;
+    if (
+      savedCid &&
+      savedCid === currentCid &&
+      typeof orig === 'string' &&
+      (span.textContent || '') === restoredTxt
+    ) {
+      span.textContent = orig;
+    }
+    delete span.dataset.cliSyncRestored;
+    delete span.dataset.cliSyncCid;
+    delete span.dataset.cliSyncOrigText;
+    delete span.dataset.cliSyncRestoredText;
+  }
+
+  function restoreAllSidebarTimestamps() {
+    state.applyingTimestamps = true;
+    try {
+      document.querySelectorAll('[data-cli-sync-restored="1"]').forEach((span) => {
+        const row = span.closest ? span.closest('[data-testid="conversation-row-sidebar"]') : null;
+        const rowCid = row ? row.getAttribute('data-cascade-id') || '' : '';
+        restoreTimeSpan(span, rowCid);
+      });
+    } finally {
+      state.applyingTimestamps = false;
+    }
+  }
+
+  function applySidebarTimestamps() {
+    if (state.disposed) return;
+    const mapKeys = state.tsMap ? Object.keys(state.tsMap) : [];
+    const active = Boolean(state.tsEnabled && mapKeys.length > 0);
+    if (!active) {
+      restoreAllSidebarTimestamps();
+      return;
+    }
+    const container = document.querySelector('[data-testid="conversation-list-sidebar"]');
+    if (!container) return;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    state.applyingTimestamps = true;
+    try {
+      const rows = container.querySelectorAll('[data-testid="conversation-row-sidebar"][data-cascade-id]');
+      rows.forEach((row) => {
+        const cid = row.getAttribute('data-cascade-id') || '';
+        const span = findRowTimeSpan(row);
+        if (!span) return;
+
+        if (cid && Object.prototype.hasOwnProperty.call(state.tsMap, cid)) {
+          const srcSec = state.tsMap[cid];
+          const formatted = formatRelativeTime(srcSec, nowSec);
+          if (!formatted) return;
+
+          const curText = span.textContent || '';
+          if (span.dataset.cliSyncCid !== cid) {
+            span.dataset.cliSyncOrigText = curText;
+            span.dataset.cliSyncCid = cid;
+          } else if (curText !== span.dataset.cliSyncRestoredText) {
+            span.dataset.cliSyncOrigText = curText;
+          }
+          if (curText !== formatted) {
+            span.textContent = formatted;
+          }
+          span.dataset.cliSyncRestored = '1';
+          span.dataset.cliSyncRestoredText = formatted;
+        } else if (span.dataset.cliSyncRestored === '1') {
+          restoreTimeSpan(span, cid);
+        }
+      });
+    } finally {
+      state.applyingTimestamps = false;
+    }
+  }
+
+  function scheduleSidebarTimestampApply(delayMs = 60) {
+    if (state.disposed || state.sidebarApplyTimer) return;
+    state.sidebarApplyTimer = setTimeout(() => {
+      state.sidebarApplyTimer = null;
+      applySidebarTimestamps();
+    }, delayMs);
+  }
+
+  function ensureSidebarObserver() {
+    if (state.disposed || typeof MutationObserver === 'undefined') return;
+    const container = document.querySelector('[data-testid="conversation-list-sidebar"]');
+    if (!container) {
+      if (state.sidebarObserver) {
+        state.sidebarObserver.disconnect();
+        state.sidebarObserver = null;
+      }
+      state.sidebarEl = null;
+      return;
+    }
+    if (state.sidebarEl === container && state.sidebarObserver) return;
+    if (state.sidebarObserver) {
+      state.sidebarObserver.disconnect();
+    }
+    state.sidebarEl = container;
+    state.sidebarObserver = new MutationObserver(() => {
+      if (state.disposed || state.applyingTimestamps) return;
+      scheduleSidebarTimestampApply(60);
+    });
+    state.sidebarObserver.observe(container, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-cascade-id'],
+    });
+    scheduleSidebarTimestampApply(20);
+  }
+
+  async function refreshDisplayTimestamps() {
+    if (state.disposed) return;
+    const reply = await bridgeCall('get_display_timestamps', {}, 8000);
+    if (state.disposed || !reply || !reply.ok || !reply.data) return;
+    const d = reply.data;
+    state.tsEnabled = Boolean(d.enabled);
+    state.tsSortToBottom = Boolean(d.sort_to_bottom);
+    state.tsMap = d.map && typeof d.map === 'object' ? d.map : {};
+    ensureSidebarObserver();
+    applySidebarTimestamps();
+  }
+
+  function startSidebarTimestampSync() {
+    ensureSidebarObserver();
+    refreshDisplayTimestamps();
+    if (!state.tsSyncTimer) {
+      state.tsSyncTimer = setInterval(() => {
+        if (!state.disposed && document.visibilityState === 'visible') {
+          refreshDisplayTimestamps();
+        }
+      }, 15000);
+    }
+    if (!state.tsTickTimer) {
+      state.tsTickTimer = setInterval(() => {
+        if (!state.disposed && state.tsEnabled && Object.keys(state.tsMap || {}).length > 0) {
+          applySidebarTimestamps();
+        }
+      }, 30000);
+    }
+  }
+
   const observer =
     typeof MutationObserver !== 'undefined'
       ? new MutationObserver(() => {
           if (state.disposed) return;
+          ensureSidebarObserver();
           if (state.activeDlg) {
             const navOk = document.getElementById(NAV_WRAP_ID);
             const paneOk = document.getElementById(PANE_ID);
@@ -1854,6 +2273,15 @@
     if (state.scanTimer) clearTimeout(state.scanTimer);
     if (state.pollTimer) clearInterval(state.pollTimer);
     if (state.toastTimer) clearTimeout(state.toastTimer);
+    if (state.tsSyncTimer) clearInterval(state.tsSyncTimer);
+    if (state.tsTickTimer) clearInterval(state.tsTickTimer);
+    if (state.sidebarApplyTimer) clearTimeout(state.sidebarApplyTimer);
+    if (state.sidebarObserver) {
+      state.sidebarObserver.disconnect();
+      state.sidebarObserver = null;
+    }
+    state.sidebarEl = null;
+    restoreAllSidebarTimestamps();
     for (const entry of state.pendingReqs.values()) {
       if (entry && entry.timer) clearTimeout(entry.timer);
       if (entry && typeof entry.resolve === 'function') {
@@ -1893,4 +2321,5 @@
   };
 
   tryMountInSettingsModal();
+  startSidebarTimestampSync();
 })();

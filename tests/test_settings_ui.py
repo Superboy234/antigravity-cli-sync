@@ -592,6 +592,169 @@ class ManagedSidecarModeAndFallbackTests(unittest.TestCase):
             self.assertIn("--apply", argv5)
             self.assertIn("--force", argv5)
 
+            # v1.2 prune_filtered and remove_imported pass new CLI flags
+            code6, _ = store.dispatch_action(
+                {"action": "prune_filtered", "params": {"include_protected": True, "dry_run": True}}
+            )
+            self.assertEqual(code6, 200)
+            argv6 = json.loads(args_out.read_text(encoding="utf-8"))
+            self.assertIn("--prune-filtered", argv6)
+            self.assertIn("--include-protected", argv6)
+            self.assertIn("--dry-run", argv6)
+
+            code7, _ = store.dispatch_action({"action": "remove_imported", "params": {}})
+            self.assertEqual(code7, 200)
+            argv7 = json.loads(args_out.read_text(encoding="utf-8"))
+            self.assertIn("--remove-imported", argv7)
+            self.assertNotIn("--include-protected", argv7)
+
+
+class V12FeaturesTests(unittest.TestCase):
+    def test_version_sync_and_v12_config_validation(self) -> None:
+        plugin_json = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(plugin_json["version"], "1.2.0")
+        self.assertEqual(settings_ui.APP_VERSION, "1.2.0")
+
+        cfg = settings_ui.default_config()
+        self.assertTrue(cfg["restore_display_timestamps"])
+        self.assertEqual(cfg["filters"]["max_age_days"], 0)
+        self.assertEqual(cfg["filters"]["max_imported_total"], 0)
+
+        valid_payload = settings_ui.default_config()
+        valid_payload["restore_display_timestamps"] = False
+        valid_payload["filters"]["max_age_days"] = 30
+        valid_payload["filters"]["max_imported_total"] = 100
+        norm, errs = settings_ui.validate_and_normalize_config(valid_payload)
+        self.assertEqual(errs, [])
+        self.assertFalse(norm["restore_display_timestamps"])
+        self.assertEqual(norm["filters"]["max_age_days"], 30)
+        self.assertEqual(norm["filters"]["max_imported_total"], 100)
+
+        for bad in (
+            {"restore_display_timestamps": "yes"},
+            {"filters": {"max_age_days": -1}},
+            {"filters": {"max_age_days": 3651}},
+            {"filters": {"max_age_days": True}},
+            {"filters": {"max_imported_total": -5}},
+            {"filters": {"max_imported_total": 10001}},
+            {"filters": {"max_imported_total": False}},
+        ):
+            _, bad_errs = settings_ui.validate_and_normalize_config(bad)
+            self.assertTrue(len(bad_errs) > 0, f"Expected validation error for {bad}")
+
+    def test_display_timestamps_endpoint_and_direct_preview_prune(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gemini_dir = Path(td) / ".gemini"
+            app_dir = gemini_dir / "antigravity"
+            (app_dir / "conversations").mkdir(parents=True)
+            (app_dir / "annotations").mkdir(parents=True)
+            (gemini_dir / "antigravity-cli" / "conversations").mkdir(parents=True)
+
+            # Create 3 App DB placeholders (2 shifted, 1 unshifted)
+            (app_dir / "conversations" / "app-shifted-new.db").write_bytes(b"db1")
+            (app_dir / "conversations" / "app-shifted-legacy.db").write_bytes(b"db2")
+            (app_dir / "conversations" / "app-normal.db").write_bytes(b"db3")
+
+            map_path = app_dir / "cli_import_map.json"
+            map_payload = {
+                "cli-1": {
+                    "app_uuid": "app-shifted-new",
+                    "sort_to_bottom": True,
+                    "source_last_modified_sec": 1796800123,
+                    "interaction_mode": 2,
+                    "steps": 2,
+                },
+                "cli-2": {
+                    "app_uuid": "app-shifted-legacy",
+                    "sort_to_bottom": True,
+                    "source_mtime_ns": 1796700000 * 1_000_000_000,
+                    "interaction_mode": 1,
+                    "steps": 3,
+                },
+                "cli-3": {
+                    "app_uuid": "app-normal",
+                    "sort_to_bottom": False,
+                    "interaction_mode": 1,
+                    "steps": 3,
+                },
+            }
+            map_path.write_text(json.dumps(map_payload), encoding="utf-8")
+            map_before = map_path.read_text(encoding="utf-8")
+
+            srv = settings_ui.create_server(
+                gemini_dir=gemini_dir,
+                ui_dir=UI_DIR,
+                port=0,
+                allow_cli_fallback=False,
+            )
+            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            th.start()
+            try:
+                token = srv.auth_token
+                st, _, body = _http_request(srv.bound_port, "GET", "/api/display-timestamps")
+                self.assertEqual(st, 200)
+                ts_resp = json.loads(body.decode("utf-8"))
+                self.assertTrue(ts_resp["ok"])
+                self.assertTrue(ts_resp["enabled"])
+                self.assertTrue(ts_resp["active"])
+                self.assertEqual(ts_resp["count"], 2)
+                self.assertEqual(ts_resp["map"]["app-shifted-new"], 1796800123)
+                self.assertEqual(ts_resp["map"]["app-shifted-legacy"], 1796700000)
+                self.assertNotIn("app-normal", ts_resp["map"])
+                # Must be strictly read-only on cli_import_map.json
+                self.assertEqual(map_path.read_text(encoding="utf-8"), map_before)
+
+                # Turning off restore_display_timestamps empties the map cleanly
+                cfg = settings_ui.default_config()
+                cfg["restore_display_timestamps"] = False
+                cfg["filters"]["exclude_non_interactive"] = True
+                st_cfg, _, _ = _http_request(
+                    srv.bound_port,
+                    "PUT",
+                    "/api/config",
+                    body=json.dumps(cfg).encode("utf-8"),
+                    headers={"X-Sidecar-Token": token},
+                )
+                self.assertEqual(st_cfg, 200)
+
+                st2, _, body2 = _http_request(srv.bound_port, "GET", "/api/display-timestamps")
+                self.assertEqual(st2, 200)
+                ts_off = json.loads(body2.decode("utf-8"))
+                self.assertFalse(ts_off["enabled"])
+                self.assertFalse(ts_off["active"])
+                self.assertEqual(ts_off["map"], {})
+
+                # Direct preview_prune works locally without a running sidecar or fallback
+                st3, _, body3 = _http_request(
+                    srv.bound_port,
+                    "POST",
+                    "/api/action",
+                    body=json.dumps({"action": "preview_prune", "params": {}}).encode("utf-8"),
+                    headers={"X-Sidecar-Token": token},
+                )
+                self.assertEqual(st3, 200)
+                p_resp = json.loads(body3.decode("utf-8"))
+                self.assertTrue(p_resp["ok"])
+                self.assertEqual(p_resp["via"], "direct")
+                self.assertEqual(p_resp["result"]["stats"]["total_alive"], 3)
+                self.assertEqual(p_resp["result"]["stats"]["would_prune"], 1)
+                self.assertEqual(p_resp["result"]["stats"]["would_keep"], 2)
+
+                st4, _, body4 = _http_request(
+                    srv.bound_port,
+                    "POST",
+                    "/api/action",
+                    body=json.dumps({"action": "preview_prune", "params": {"remove_all": True}}).encode("utf-8"),
+                    headers={"X-Sidecar-Token": token},
+                )
+                self.assertEqual(st4, 200)
+                p_all = json.loads(body4.decode("utf-8"))
+                self.assertEqual(p_all["result"]["stats"]["would_prune"], 3)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=3)
+
 
 class FrontendStaticSafetyAuditTests(unittest.TestCase):
     def test_zero_external_cdn_and_zero_unsafe_dom_sinks(self) -> None:

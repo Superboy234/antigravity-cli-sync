@@ -1282,6 +1282,193 @@ class TestSyncReadabilityAndSafety(unittest.TestCase):
             if proc.stdout:
                 proc.stdout.close()
 
+    def test_v12_max_age_days_and_max_imported_total_and_source_ts_recorded(self) -> None:
+        self._enable_mock_ls_env()
+        now = int(time.time())
+        c_recent1, _ = _create_synthetic_cli_conv(self.gemini_dir, created_sec=now - 3600, step_count=2)
+        c_recent2, _ = _create_synthetic_cli_conv(self.gemini_dir, created_sec=now - 7200, step_count=2)
+        c_mid, _ = _create_synthetic_cli_conv(self.gemini_dir, created_sec=now - 86400 * 5, step_count=2)
+        c_old, _ = _create_synthetic_cli_conv(self.gemini_dir, created_sec=now - 86400 * 40, step_count=2)
+
+        # Ensure mtime order matches logical timestamps so newest are scanned first
+        for offset_idx, cid in enumerate((c_recent1, c_recent2, c_mid, c_old)):
+            p = self.cli_dir / "conversations" / f"{cid}.db"
+            t_val = now - offset_idx * 1000
+            os.utime(p, (t_val, t_val))
+
+        cfg = sync_mod.default_config()
+        cfg["sort_to_bottom"] = True
+        cfg["sort_to_bottom_years"] = 10
+        cfg["filters"]["max_age_days"] = 14
+        cfg["filters"]["max_imported_total"] = 2
+
+        stats = sync_mod.run_sync_pass(gemini_dir=self.gemini_dir, do_apply=True, wanted_ids=None, config=cfg)
+        self.assertEqual(stats["created"], 2)
+        self.assertEqual(stats["skipped_filtered"], 2)
+
+        imap = sync_mod.load_import_map(self.app_dir / sync_mod.IMPORT_MAP_FILENAME)
+        self.assertEqual(set(imap.keys()), {c_recent1, c_recent2})
+        # source_last_modified_sec must store true unshifted CLI timestamp, not the -10y shifted one
+        self.assertGreater(imap[c_recent1]["source_last_modified_sec"], now - 4000)
+        self.assertLessEqual(imap[c_recent1]["source_last_modified_sec"], now + 100)
+        self.assertTrue(imap[c_recent1]["sort_to_bottom"])
+
+    def test_v12_preview_prune_and_prune_filtered_protects_important_and_preserves_cli_source(self) -> None:
+        self._enable_mock_ls_env()
+        now = int(time.time())
+        c_keep, db_keep = _create_synthetic_cli_conv(
+            self.gemini_dir, created_sec=now - 600, interaction_mode=1, step_count=2
+        )
+        c_drop, db_drop = _create_synthetic_cli_conv(
+            self.gemini_dir, created_sec=now - 500, interaction_mode=2, step_count=2
+        )
+        c_pin, db_pin = _create_synthetic_cli_conv(
+            self.gemini_dir, created_sec=now - 400, interaction_mode=2, step_count=2
+        )
+        c_star, db_star = _create_synthetic_cli_conv(
+            self.gemini_dir, created_sec=now - 300, interaction_mode=2, step_count=2
+        )
+        c_div, db_div = _create_synthetic_cli_conv(
+            self.gemini_dir, created_sec=now - 200, interaction_mode=2, step_count=2
+        )
+        src_hashes = {
+            cid: hashlib.sha256(p.read_bytes()).hexdigest()
+            for cid, p in (
+                (c_keep, db_keep),
+                (c_drop, db_drop),
+                (c_pin, db_pin),
+                (c_star, db_star),
+                (c_div, db_div),
+            )
+        }
+
+        cfg = sync_mod.default_config()
+        sync_mod.run_sync_pass(gemini_dir=self.gemini_dir, do_apply=True, wanted_ids=None, config=cfg)
+        imap = sync_mod.load_import_map(self.app_dir / sync_mod.IMPORT_MAP_FILENAME)
+        self.assertEqual(len(imap), 5)
+
+        # Mark pinned, starred, and diverged on App clones
+        pin_ann = self.app_dir / "annotations" / f"{imap[c_pin]['app_uuid']}.pbtxt"
+        with open(pin_ann, "a", encoding="utf-8") as fh:
+            fh.write("pinned: true\n")
+        star_ann = self.app_dir / "annotations" / f"{imap[c_star]['app_uuid']}.pbtxt"
+        with open(star_ann, "a", encoding="utf-8") as fh:
+            fh.write("starred: true\n")
+        div_db = self.app_dir / "conversations" / f"{imap[c_div]['app_uuid']}.db"
+        con = sqlite3.connect(str(div_db))
+        con.execute("INSERT INTO steps VALUES (2, 14, 2, ?, ?, 0)", (b"", b""))
+        con.commit()
+        con.close()
+
+        # Enable exclude_non_interactive filter -> preview first (read-only)
+        cfg["filters"]["exclude_non_interactive"] = True
+        prev = sync_mod.run_batch_action(action="preview_prune", gemini_dir=self.gemini_dir, cfg=cfg)
+        self.assertEqual(prev["status"], "ok")
+        self.assertEqual(prev["stats"]["total_alive"], 5)
+        self.assertEqual(prev["stats"]["would_prune"], 1)
+        self.assertEqual(prev["stats"]["would_keep"], 4)
+        self.assertEqual(prev["stats"]["protected"], 3)
+        self.assertEqual(prev["stats"]["protected_reasons"], {"pinned": 1, "starred": 1, "diverged": 1})
+        self.assertEqual(prev["prune_ids"], [c_drop])
+        # Preview must not delete anything
+        self.assertTrue((self.app_dir / "conversations" / f"{imap[c_drop]['app_uuid']}.db").exists())
+
+        # Execute prune_filtered (default protects pinned/starred/diverged)
+        res = sync_mod.run_batch_action(action="prune_filtered", gemini_dir=self.gemini_dir, cfg=cfg)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["stats"]["removed"], 1)
+        self.assertEqual(res["stats"]["hot_deleted"], 1)
+        self.assertEqual(res["stats"]["protected"], 3)
+        self.assertFalse((self.app_dir / "conversations" / f"{imap[c_drop]['app_uuid']}.db").exists())
+        self.assertTrue((self.app_dir / "conversations" / f"{imap[c_keep]['app_uuid']}.db").exists())
+        self.assertTrue((self.app_dir / "conversations" / f"{imap[c_pin]['app_uuid']}.db").exists())
+        self.assertTrue((self.app_dir / "conversations" / f"{imap[c_star]['app_uuid']}.db").exists())
+        self.assertTrue((self.app_dir / "conversations" / f"{imap[c_div]['app_uuid']}.db").exists())
+
+        # Dropped item removed from import_map; next sync pass must NOT re-import it (filtered out)
+        imap2 = sync_mod.load_import_map(self.app_dir / sync_mod.IMPORT_MAP_FILENAME)
+        self.assertNotIn(c_drop, imap2)
+        st_after = sync_mod.run_sync_pass(gemini_dir=self.gemini_dir, do_apply=True, wanted_ids=None, config=cfg)
+        self.assertEqual(st_after["created"], 0)
+        self.assertEqual(st_after["skipped_filtered"], 1)
+
+        # Explicitly include_protected=True prunes the 3 protected non-interactive clones too
+        res_all = sync_mod.run_batch_action(
+            action="prune_filtered",
+            gemini_dir=self.gemini_dir,
+            cfg=cfg,
+            params={"include_protected": True},
+        )
+        self.assertEqual(res_all["stats"]["removed"], 3)
+        imap3 = sync_mod.load_import_map(self.app_dir / sync_mod.IMPORT_MAP_FILENAME)
+        self.assertEqual(list(imap3.keys()), [c_keep])
+
+        # CRITICAL SAFETY INVARIANT: every CLI source DB must remain 100% byte-identical
+        for cid, expected_sha in src_hashes.items():
+            p = self.cli_dir / "conversations" / f"{cid}.db"
+            self.assertTrue(p.exists(), f"CLI source DB missing for {cid}")
+            self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), expected_sha)
+
+    def test_v12_remove_imported_tombstone_prevents_reimport_and_cli_flags(self) -> None:
+        self._enable_mock_ls_env()
+        now = int(time.time())
+        c1, db1 = _create_synthetic_cli_conv(self.gemini_dir, created_sec=now - 300, interaction_mode=1)
+        c2, db2 = _create_synthetic_cli_conv(self.gemini_dir, created_sec=now - 200, interaction_mode=1)
+        sha1 = hashlib.sha256(db1.read_bytes()).hexdigest()
+        sha2 = hashlib.sha256(db2.read_bytes()).hexdigest()
+
+        cfg = sync_mod.default_config()
+        sync_mod.run_sync_pass(gemini_dir=self.gemini_dir, do_apply=True, wanted_ids=None, config=cfg)
+        imap = sync_mod.load_import_map(self.app_dir / sync_mod.IMPORT_MAP_FILENAME)
+
+        # Star c2 so it is protected
+        with open(self.app_dir / "annotations" / f"{imap[c2]['app_uuid']}.pbtxt", "a", encoding="utf-8") as fh:
+            fh.write("starred: true\n")
+
+        # Preview remove_all
+        prev = sync_mod.run_batch_action(
+            action="preview_prune",
+            gemini_dir=self.gemini_dir,
+            cfg=cfg,
+            params={"remove_all": True},
+        )
+        self.assertEqual(prev["stats"]["would_prune"], 1)
+        self.assertEqual(prev["stats"]["protected"], 1)
+
+        # Execute remove_imported via CLI flag
+        rc = sync_mod.main(["--gemini-dir", str(self.gemini_dir), "--remove-imported"])
+        self.assertEqual(rc, 0)
+        self.assertFalse((self.app_dir / "conversations" / f"{imap[c1]['app_uuid']}.db").exists())
+        self.assertTrue((self.app_dir / "conversations" / f"{imap[c2]['app_uuid']}.db").exists())
+
+        # Tombstone kept in import_map so watch daemon will NOT re-import c1
+        imap2 = sync_mod.load_import_map(self.app_dir / sync_mod.IMPORT_MAP_FILENAME)
+        self.assertIn(c1, imap2)
+        self.assertTrue(bool(imap2[c1].get("removed_at")))
+
+        st_next = sync_mod.run_sync_pass(gemini_dir=self.gemini_dir, do_apply=True, wanted_ids=None, config=cfg)
+        self.assertEqual(st_next["created"], 0)
+        self.assertEqual(st_next["skipped_deleted"], 1)
+
+        # CLI source DBs strictly untouched
+        self.assertEqual(hashlib.sha256(db1.read_bytes()).hexdigest(), sha1)
+        self.assertEqual(hashlib.sha256(db2.read_bytes()).hexdigest(), sha2)
+
+        # CLI flag smoke test for --preview-prune and v1.2 filter flags
+        rc_prev = sync_mod.main(
+            [
+                "--gemini-dir",
+                str(self.gemini_dir),
+                "--preview-prune",
+                "--max-age-days",
+                "30",
+                "--max-imported-total",
+                "50",
+                "--no-restore-display-timestamps",
+            ]
+        )
+        self.assertEqual(rc_prev, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

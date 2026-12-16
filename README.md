@@ -8,15 +8,17 @@ An **Antigravity Sidecar Plugin** that automatically syncs local `agy` CLI conve
 - **Integrated Settings UI (`settings` Sidecar)**:
   - **Antigravity Settings Modal Integration (optional, zero binary patching)**: When Antigravity App runs with a local loopback DevTools port (CDP), the `settings` sidecar automatically mounts a **CLI Sync** tab inside the native **Settings** dialog sidebar — styled to match the App theme and coexisting cleanly with other custom Settings tabs. When no CDP port is active, it stays completely silent without errors (disable with `--no-settings-modal` or `AGY_DISABLE_SETTINGS_MODAL=1`; override port with `AGY_CDP_URL` / `AGY_CDP_PORT`).
   - **Native Sidecar Aux Pane & Standalone Browser**: Always available via `sidecar://cli-conversation-sync/settings/` inside Antigravity App or `http://127.0.0.1:8765/` in any local browser. Zero CDN / zero npm build, bilingual (Traditional Chinese / English), strictly loopback-bound with CSRF / Origin / CSP guards.
-- **Two-Layer CLI Conversation Filtering**:
-  - **Pre-import Filters**: Master `enabled` toggle, `exclude_non_interactive` (filters out scripted `-p` / headless sessions), explicit `interaction_modes` (`1` interactive / `2` non-interactive), `min_steps`, `include_projects` / `exclude_projects`, `include_workspace_patterns` / `exclude_workspace_patterns`, and `exclude_title_regex`.
-  - **App-Native Sidebar Organization**: Route CLI chats via `project_routing` (`match`, `standalone` collapsible bottom section, `dedicated` project folder, or `keep`), optionally import as archived (`archive_on_import`), attach `import_tags` (default `["cli-sync"]`), and toggle visibility across all already-imported CLI chats in one click (`--hide-imported` / `--show-imported`).
+- **Two-Layer CLI Conversation Filtering & Safe Cleanup**:
+  - **Pre-import Filters**: Master `enabled` toggle, `exclude_non_interactive` (filters out scripted `-p` / headless sessions), explicit `interaction_modes` (`1` interactive / `2` non-interactive), `min_steps`, `max_age_days`, `max_imported_total`, `include_projects` / `exclude_projects`, `include_workspace_patterns` / `exclude_workspace_patterns`, and `exclude_title_regex`.
+  - **App-Native Sidebar Organization**: Route CLI chats via `project_routing` (`match`, `standalone` collapsible bottom section with zero timestamp shifting, `dedicated` project folder, or `keep`), optionally import as archived (`archive_on_import`), attach `import_tags` (default `["cli-sync"]`), and toggle visibility across all already-imported CLI chats in one click (`--hide-imported` / `--show-imported`).
+  - **Safe Batch Cleanup (App Clones Only)**: Preview exact counts (`--preview-prune`) and prune clones that no longer match your filters (`--prune-filtered`) or clear imported clones (`--remove-imported`). Automatically protects `pinned`, `starred`, `locked`, and App-diverged conversations, and **never** deletes source CLI databases in `~/.gemini/antigravity-cli/`.
 - **Configurable Auto Mark-as-Read**:
   - Enable `auto_mark_read` so newly synced CLI conversations never flood unread badges, with optional `inbox_auto_resolve` to collapse them into Inbox Resolved.
   - Mark already-imported CLI conversations as read **in place** without changing UUIDs (`--mark-imported-read` or via Settings UI).
-- **Configurable Sort-to-Bottom**:
-  - Enable `sort_to_bottom` (configurable 1–25 year offset, default `10`) to shift timestamps in cloned conversation databases so CLI chats sort below native App conversations across both **Last Updated** and **Last Prompt** views while preserving exact relative ordering among CLI chats.
-  - Source CLI databases in `~/.gemini/antigravity-cli/` are never modified. Apply or revert on existing synced conversations safely via atomic Hot-Replace (`--apply-sort-to-bottom`, `--restore-timestamps`).
+- **Dual-Track Sort-to-Bottom & Real Relative Time Display (Zero Private Store Patching)**:
+  - **Track A (Zero-Shift Standalone Bucket)**: Set `project_routing: "standalone"` with `sort_to_bottom: false` to keep all CLI chats in the collapsible bottom **Standalone** section with 100% real timestamps and without taking up the per-project top-6 visible slots.
+  - **Track B (Per-Project Bottom + Restored Relative Time Labels)**: Enable `sort_to_bottom` (configurable 1–25 year offset, default `10`) together with `restore_display_timestamps: true` (default). Cloned databases sort cleanly below native App chats across both **Last Updated** and **Last Prompt** views while preserving exact relative order, and when the Settings Modal CDP bridge is active, the sidebar replaces `10y` labels with real relative ages (`just now` / `5m` / `2h` / `3d` / `2w` / `3mo`) cleanly and reversibly.
+  - **Quick Presets** in Settings UI let you switch between both recommended setups in one click. Source CLI databases in `~/.gemini/antigravity-cli/` are never modified, and existing conversations can be shifted or reverted safely via atomic Hot-Replace (`--apply-sort-to-bottom`, `--restore-timestamps`).
 - **Instant Live Hot Reload & Atomic Hot-Replace**:
   - Uses the sidecar's inherited local `product.v1.ConversationService` endpoint to load new and updated conversations directly into the running App without restarting.
   - Resumed CLI sessions atomically Hot-Replace their App snapshot while preserving user-set `title`, `starred`, `pinned`, `archived`, `tags`, and `conversationGroupId`.
@@ -87,6 +89,7 @@ The `sync` sidecar monitors `cli_sync_config.json` automatically and hot-reloads
   "inbox_auto_resolve": false,
   "sort_to_bottom": false,
   "sort_to_bottom_years": 10,
+  "restore_display_timestamps": true,
   "archive_on_import": false,
   "import_tags": ["cli-sync"],
   "project_routing": "match",
@@ -102,7 +105,9 @@ The `sync` sidecar monitors `cli_sync_config.json` automatically and hot-reloads
     "exclude_projects": [],
     "include_workspace_patterns": [],
     "exclude_workspace_patterns": [],
-    "exclude_title_regex": []
+    "exclude_title_regex": [],
+    "max_age_days": 0,
+    "max_imported_total": 0
   }
 }
 ```
@@ -120,6 +125,7 @@ The `sync` sidecar monitors `cli_sync_config.json` automatically and hot-reloads
 | `inbox_auto_resolve` | `false` | Also write `inbox_resolved_at` so CLI chats collapse into the Inbox Resolved section. |
 | `sort_to_bottom` | `false` | Shift cloned timestamps backwards so CLI chats sort below native App chats while preserving relative order. |
 | `sort_to_bottom_years` | `10` | Year offset (`1`–`25`) used when `sort_to_bottom` is enabled. |
+| `restore_display_timestamps` | `true` | When `sort_to_bottom` is active and the Settings Modal CDP bridge is connected, restores real relative time labels (`5m`, `2h`, `3d`, etc.) in the sidebar without affecting bottom sort order. |
 | `archive_on_import` | `false` | Import CLI chats as archived (hidden from main sidebar; visible under **Archived Only** or `Ctrl+K`). |
 | `import_tags` | `["cli-sync"]` | Tags written to `annotations.tags` on imported conversations. |
 | `project_routing` | `"match"` | `"match"` (map by workspace URI), `"standalone"` (`outside-of-project` collapsible section), `"dedicated"` (route all to `dedicated_project_id`), or `"keep"`. |
@@ -133,6 +139,8 @@ The `sync` sidecar monitors `cli_sync_config.json` automatically and hot-reloads
 | `filters.include_projects` / `exclude_projects` | `[]` | Allowlist / denylist matched against project IDs or project display names. |
 | `filters.include_workspace_patterns` / `exclude_workspace_patterns` | `[]` | Case-insensitive `fnmatch` glob or substring rules against normalized workspace paths. |
 | `filters.exclude_title_regex` | `[]` | Case-insensitive regex rules matched against title / preview text. |
+| `filters.max_age_days` | `0` | Only sync/keep CLI conversations from the last `N` days (`0`–`3650`, `0` = unlimited). |
+| `filters.max_imported_total` | `0` | Cap total imported CLI conversations kept in the App (`0`–`10000`, `0` = unlimited; keeps newest `N`). |
 
 ## Manual CLI & Batch Actions
 
@@ -154,6 +162,12 @@ python scripts/cli_to_app_sync.py --mark-imported-read     # Mark all imported C
 python scripts/cli_to_app_sync.py --apply-sort-to-bottom --sort-to-bottom --sort-to-bottom-years 10
 python scripts/cli_to_app_sync.py --restore-timestamps     # Revert sort-to-bottom to original CLI timestamps
 python scripts/cli_to_app_sync.py --apply-existing --sync-archive
+
+# Safe cleanup of already-imported App clones (never touches ~/.gemini/antigravity-cli/)
+python scripts/cli_to_app_sync.py --preview-prune          # Read-only count of clones to prune / keep / protect
+python scripts/cli_to_app_sync.py --prune-filtered         # Remove App clones not matching current filters (protects pinned/starred/diverged)
+python scripts/cli_to_app_sync.py --remove-imported        # Remove all unprotected App clones (keeps tombstones to prevent re-import)
+python scripts/cli_to_app_sync.py --prune-filtered --include-protected  # Explicitly include pinned/starred/diverged clones
 ```
 
 All batch actions accept `--id <cli-uuid>` (repeatable) to target specific conversations.
