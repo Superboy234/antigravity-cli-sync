@@ -68,6 +68,7 @@ ACTION_QUEUE_DIRNAME = "cli_sync_action_queue"  # one file per request while the
 MAX_RECENT_ACTIONS = 32
 STATUS_FILENAME = "cli_sync_status.json"
 IMPORT_MAP_FILENAME = "cli_import_map.json"
+LEFTOVERS_FILENAME = "cli_sync_leftovers.json"  # App copies that could not be deleted yet
 WATCH_LOCK_FILENAME = "cli_sync_watch.lock"
 
 # Bounded I/O: every file and RPC response this script parses is capped so a corrupt or
@@ -2446,6 +2447,76 @@ def _remove_app_clone(app_dir: Path, app_uuid: str, *, ls_available: bool) -> Tu
     return (not app_db.exists()), hot_deleted
 
 
+def _load_leftovers(app_dir: Path) -> Dict[str, Dict[str, Any]]:
+    try:
+        data = json.loads(_read_text_bounded(app_dir / LEFTOVERS_FILENAME, max_bytes=MAX_IMPORT_MAP_BYTES))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if _SAFE_APP_UUID_RE.match(k) and isinstance(v, dict)}
+
+
+def _save_leftovers(app_dir: Path, leftovers: Dict[str, Dict[str, Any]]) -> None:
+    path = app_dir / LEFTOVERS_FILENAME
+    try:
+        if leftovers:
+            _atomic_write_json(path, leftovers)
+        else:
+            path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print(f"[WARN] Could not update {path.name}: {exc}", flush=True)
+
+
+def _discard_copy(app_dir: Path, app_uuid: str, steps: int, *, ls_available: bool, staged_for: str = "") -> None:
+    """Delete a copy that no import map entry points to; if that fails, remember it for later.
+
+    `steps` is what the sync wrote into it. `staged_for` names the CLI conversation when the
+    copy is a rolled back new one, so that no further one is made while it is still there.
+    """
+    _remove_app_clone(app_dir, app_uuid, ls_available=ls_available)
+    if (app_dir / "conversations" / f"{app_uuid}.db").exists():
+        leftovers = _load_leftovers(app_dir)
+        leftovers[app_uuid] = {"steps": steps, "staged_for": staged_for}
+        _save_leftovers(app_dir, leftovers)
+
+
+def _discard_replaced_copy(app_dir: Path, app_uuid: str, steps: int, carried_ann: Dict[str, Any]) -> str:
+    """Delete the old copy after a hot-replace, unless the user changed it at the last moment."""
+    if (app_dir / "conversations" / f"{app_uuid}.db").exists():
+        reason = _why_not_replace(app_dir, app_uuid, steps, carried_ann=carried_ann)
+        if reason:
+            print(f"[WARN] Kept the replaced App copy {app_uuid[:8]}.. too ({reason}).", flush=True)
+            return f" (old copy kept: {reason})"
+    _discard_copy(app_dir, app_uuid, steps, ls_available=True)
+    return ""
+
+
+def _retry_leftovers(app_dir: Path, import_map: Dict[str, dict], *, ls_available: bool) -> Set[str]:
+    """Delete remembered copies now; return the CLI ids that still have a rolled back one."""
+    leftovers = _load_leftovers(app_dir)
+    if not leftovers:
+        return set()
+    tracked = {_record_app_uuid(rec) for rec in import_map.values()}
+    remaining = dict(leftovers)
+    for app_uuid, info in leftovers.items():
+        app_db = app_dir / "conversations" / f"{app_uuid}.db"
+        if app_uuid not in tracked and app_db.exists():
+            reason = _why_not_replace(app_dir, app_uuid, _record_int(info, "steps"))
+            if reason in ("locked", "unreadable"):
+                continue
+            if reason is None:
+                _remove_app_clone(app_dir, app_uuid, ls_available=ls_available)
+                if app_db.exists():
+                    continue
+        del remaining[app_uuid]  # deleted, tracked, or the user continued it: no longer ours to delete
+    if len(remaining) != len(leftovers):
+        _save_leftovers(app_dir, remaining)
+    return {str(info["staged_for"]) for info in remaining.values() if info.get("staged_for")}
+
+
 def evaluate_prune_candidates(
     *,
     gemini_dir: Path,
@@ -2779,6 +2850,7 @@ def _run_batch_action(
             "stats": stats,
         }
 
+    waiting_for_cleanup = _retry_leftovers(app_dir, import_map, ls_available=ls_available)
     for old_uuid, rec in list(import_map.items()):
         staged_uuid: Optional[str] = None  # new copy that the import map does not know yet
         if wanted_ids is not None and old_uuid not in wanted_ids:
@@ -2875,6 +2947,8 @@ def _run_batch_action(
                 need_db_rewrite = need_ts_change or need_proj_change
 
                 if need_db_rewrite:
+                    if old_uuid in waiting_for_cleanup:
+                        raise RuntimeError("an unfinished App copy could not be deleted yet")
                     if not src_db.exists():
                         stats["skipped_missing_source"] += 1
                         continue
@@ -2955,7 +3029,7 @@ def _run_batch_action(
                             hot_replace_ok = use_hot_replace
                     if use_hot_replace and not hot_replace_ok:
                         # Clean up newly staged orphan if LS hot reload failed, keep old intact
-                        _remove_app_clone(app_dir, new_app_uuid, ls_available=False)
+                        _discard_copy(app_dir, new_app_uuid, steps_now, ls_available=False, staged_for=old_uuid)
                         stats["errors"] += 1
                         continue
                     if use_hot_replace and _why_not_replace(
@@ -2965,7 +3039,7 @@ def _run_batch_action(
                         new_steps=copied_steps or 0,
                         carried_ann=preserved_disk,
                     ):
-                        _remove_app_clone(app_dir, new_app_uuid, ls_available=True)
+                        _discard_copy(app_dir, new_app_uuid, steps_now, ls_available=True, staged_for=old_uuid)
                         stats["skipped_diverged"] += 1
                         continue
 
@@ -2999,9 +3073,7 @@ def _run_batch_action(
                     stats["updated"] += 1
                     if use_hot_replace:
                         # The map points at the new copy: only now may the old one go
-                        delete_app_conversation(app_uuid)
-                        if old_brain_dir.exists():
-                            shutil.rmtree(old_brain_dir, ignore_errors=True)
+                        _discard_replaced_copy(app_dir, app_uuid, _record_int(prev_rec, "steps"), preserved_disk)
                         stats["hot_replaced"] += 1
                 elif action_norm == "apply_existing":
                     # Only annotation-level updates needed (auto_mark_read / inbox_auto_resolve / archive)
@@ -3069,7 +3141,8 @@ def _run_batch_action(
             stats["errors"] += 1
             print(f"[WARN] Batch action '{action}' failed for {old_uuid[:8]}..: {e}", flush=True)
             if staged_uuid:
-                _remove_app_clone(app_dir, staged_uuid, ls_available=ls_available)
+                staged_steps = count_steps_readonly(app_dir / "conversations" / f"{staged_uuid}.db") or 0
+                _discard_copy(app_dir, staged_uuid, staged_steps, ls_available=ls_available, staged_for=old_uuid)
 
     msg = (
         f"Action '{action}' done: updated={stats['updated']}, "
@@ -3323,6 +3396,12 @@ def run_sync_pass(
     # Raises ImportMapError before anything is cloned, deleted or saved.
     import_map = load_import_map(map_path, repair=do_apply)
     map_dirty = False
+
+    waiting_for_cleanup = (
+        _retry_leftovers(app_dir, import_map, ls_available=eff_hot_reload and has_inherited_ls_env())
+        if do_apply
+        else set()
+    )
 
     # Retry any pending hot-reloads from previous ticks (e.g. App LS still warming up)
     if do_apply and eff_hot_reload and pending_hot_reload:
@@ -3606,6 +3685,11 @@ def run_sync_pass(
                 stats["skipped_cap"] += 1
                 continue
 
+        if old_uuid in waiting_for_cleanup:
+            stats["errors"] += 1
+            print(f"[WARN] {old_uuid[:8]}.. waits: an unfinished App copy could not be deleted yet.", flush=True)
+            continue
+
         if was_remapped:
             stats["remapped"] += 1
 
@@ -3693,7 +3777,7 @@ def run_sync_pass(
                 )
                 if not hot_replace_ok or changed_in_app:
                     # Roll back the staged clone so the existing App UUID stays, without duplicates
-                    _remove_app_clone(app_dir, app_uuid, ls_available=hot_replace_ok)
+                    _discard_copy(app_dir, app_uuid, steps, ls_available=hot_replace_ok, staged_for=old_uuid)
                     if pending_hot_reload is not None:
                         pending_hot_reload.pop(app_uuid, None)
                     stats["skipped_diverged" if changed_in_app else "errors"] += 1
@@ -3733,7 +3817,13 @@ def run_sync_pass(
             except Exception as e:
                 # Not recorded means not imported: a copy nobody tracks would come back every pass
                 if app_uuid != old_app_uuid:
-                    _remove_app_clone(app_dir, app_uuid, ls_available=eff_hot_reload and has_inherited_ls_env())
+                    _discard_copy(
+                        app_dir,
+                        app_uuid,
+                        steps,
+                        ls_available=eff_hot_reload and has_inherited_ls_env(),
+                        staged_for=old_uuid,
+                    )
                     if pending_hot_reload is not None:
                         pending_hot_reload.pop(app_uuid, None)
                 if existing is not None:
@@ -3747,12 +3837,9 @@ def run_sync_pass(
 
             # The map points at the new copy: only now may the old one go
             if hot_replace_ok and old_app_uuid and old_app_uuid != app_uuid:
-                del_ok, del_reason = delete_app_conversation(old_app_uuid)
-                if not del_ok:
-                    hr_note += f" (cleanup_old={del_reason})"
-                old_brain = app_dir / "brain" / old_app_uuid
-                if old_brain.exists():
-                    shutil.rmtree(old_brain, ignore_errors=True)
+                hr_note += _discard_replaced_copy(
+                    app_dir, old_app_uuid, _record_int(existing or {}, "steps"), preserved_disk
+                )
 
             verb = "HOT-REPLACED" if hot_replace_ok else ("UPDATED" if is_update else "CLONED")
             stats["updated" if is_update else "created"] += 1

@@ -247,6 +247,78 @@ class ChangedMeanwhileTest(CopyProtectionCase):
         self.assertEqual(self.sync(), {"updated": 1})
 
 
+class LeftoverCopyTest(CopyProtectionCase):
+    """A copy that cannot be deleted right now is remembered instead of piling up."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.cid, self.src = self.conv()
+        self.sync()
+        self.old = self.copy_of(self.cid)
+        _add_step(self.src, 3)
+        self.cfg["hot_reload"] = True
+        self.answers = {"UpdateConversation": (True, {}, "ok"), "DeleteConversation": (True, {}, "ok")}
+        self.busy: List[str] = []  # stems of databases that cannot be deleted; "new" is any but the old
+        real_unlink = Path.unlink
+
+        def unlink(path: Path, *args: Any, **kwargs: Any) -> None:
+            if path.suffix == ".db" and path.parent.name == "conversations":
+                if ("old" if path == self.old else "new") in self.busy:
+                    raise PermissionError(13, "in use")
+            real_unlink(path, *args, **kwargs)
+
+        for patch in (
+            mock.patch.object(sync_mod, "has_inherited_ls_env", lambda: True),
+            mock.patch.object(
+                sync_mod, "call_conversation_rpc", lambda m, _p: self.answers.get(m, (True, {}, "ok"))
+            ),
+            mock.patch.object(Path, "unlink", unlink),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def copies(self) -> List[Path]:
+        return sorted((self.app / "conversations").glob("*.db"))
+
+    def test_failed_rollback_leaves_one_copy_and_is_repeated(self) -> None:
+        for name, act in (("sync", self.sync), ("batch", lambda: self.action("apply_sort_to_bottom", sort_to_bottom=True))):
+            with self.subTest(name):
+                self.answers["UpdateConversation"] = (False, None, "http_500")
+                self.busy = ["new"]
+                for _ in range(3):
+                    self.assertEqual(act().get("errors"), 1)
+                self.assertEqual(len(self.copies()), 2)
+                self.busy = []
+                act()
+                self.assertEqual(self.copies(), [self.old])
+                self.assertFalse((self.app / sync_mod.LEFTOVERS_FILENAME).exists())
+
+    def test_leftover_the_user_continued_is_not_deleted(self) -> None:
+        self.answers["UpdateConversation"] = (False, None, "http_500")
+        self.busy = ["new"]
+        self.sync()
+        leftover = next(p for p in self.copies() if p != self.old)
+        _add_step(leftover, 77, TYPED)
+        self.busy = []
+        self.sync()
+        self.assertIn(TYPED, _payloads(leftover))
+
+    def test_replaced_copy_that_could_not_be_deleted_goes_later(self) -> None:
+        self.answers["DeleteConversation"] = (False, None, "http_500")
+        self.busy = ["old"]
+        brain = self.app / "brain" / self.old.stem
+        brain.mkdir(parents=True)
+        (brain / "own.md").write_text("App artifact", encoding="utf-8")
+        self.assertEqual(self.sync().get("updated"), 1)
+        self.assertEqual(len(self.copies()), 2)
+        self.assertTrue((brain / "own.md").exists())
+        self.busy = []
+        self.sync()
+        self.assertEqual(self.copies(), [self.copy_of(self.cid)])
+        self.assertNotEqual(self.copies(), [self.old])
+        self.assertFalse(brain.exists())
+
+
 class UserContentTest(CopyProtectionCase):
     def test_conversation_rewound_and_continued_in_the_app_is_kept(self) -> None:
         cid, src = self.conv(steps=6)
