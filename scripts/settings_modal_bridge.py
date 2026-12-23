@@ -4,7 +4,9 @@
 Architecture & safety guarantees:
 - Pure Python 3 standard library (includes a minimal RFC 6455 loopback WebSocket client).
 - Strictly loopback-only (`127.0.0.1`, `localhost`, `::1`); non-loopback CDP URLs are rejected.
-- Verifies an Antigravity host window fingerprint before injecting UI or registering bindings.
+- Only attaches to vscode-file or exact-loopback pages, and verifies an Antigravity host window
+  fingerprint before injecting UI or registering bindings.
+- Re-validates the page URL for every binding call and navigation; detaches when it stops matching.
 - Uses CDP `Runtime.addBinding` (`__cliSyncBridgeCall`) so the Settings modal communicates
   directly with `SettingsStore` without any cross-origin fetch or iframe CSP issues.
 - Fails completely silently with gentle backoff when no CDP port is active (never interrupts
@@ -48,13 +50,6 @@ MAX_INJECTOR_SOURCE_BYTES = 4 * 1024 * 1024  # 4 MiB
 MAX_SKIPPED_TARGETS = 512
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-ALLOWED_PAGE_PREFIXES = (
-    "http://127.0.0.1",
-    "https://127.0.0.1",
-    "http://localhost",
-    "https://localhost",
-    "vscode-file://",
-)
 
 HOST_FINGERPRINT_EXPR = """(() => {
   try {
@@ -95,6 +90,27 @@ def validate_loopback_url(url: str, *, allowed_schemes: Tuple[str, ...]) -> urll
     if parsed.port is None or not (1 <= parsed.port <= 65535):
         raise ValueError(f"Invalid loopback port in URL: {url!r}")
     return parsed
+
+
+def is_trusted_page_url(url: Any) -> bool:
+    """Return True only for the App's own origins: vscode-file, or http(s) on an exact loopback host.
+
+    The host is compared as a whole. A prefix match would also accept `localhost.evil.example`
+    or `127.0.0.1@evil.example`.
+    """
+    if not isinstance(url, str) or any(ch <= " " or ch in "\\\x7f" for ch in url):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        parts.port  # raises ValueError when out of range
+    except ValueError:
+        return False
+    if "@" in parts.netloc:
+        return False
+    if parts.scheme == "vscode-file":
+        return True
+    return parts.scheme in ("http", "https") and host in LOOPBACK_HOSTS
 
 
 def extract_jsonc_int_property(raw: str, prop_name: str) -> Optional[int]:
@@ -182,9 +198,13 @@ def discover_cdp_ports(
     explicit_cdp_port: Optional[int] = None,
     home_dir: Optional[Path] = None,
     port_files: Optional[Sequence[Path]] = None,
-    include_fallback_ports: bool = True,
+    include_fallback_ports: bool = False,
 ) -> List[Tuple[str, int]]:
-    """Return prioritized deduplicated list of `(loopback_host, port)` CDP endpoints."""
+    """Return prioritized deduplicated list of `(loopback_host, port)` CDP endpoints.
+
+    The well-known ports 9222/9223 are opt-in: without a hint from the App they may belong to any
+    browser or local process.
+    """
     endpoints: List[Tuple[str, int]] = []
     seen: Set[Tuple[str, int]] = set()
 
@@ -244,14 +264,21 @@ def discover_cdp_ports(
     return endpoints
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
 def fetch_cdp_targets(host: str, port: int, *, timeout: float = 0.6) -> List[Dict[str, Any]]:
     if not _is_loopback_host(host):
         raise ValueError(f"Refusing non-loopback CDP host: {host!r}")
     url_host = f"[{host}]" if ":" in host else host
     url = f"http://{url_host}:{port}/json/list"
     req = urllib.request.Request(url, method="GET")
+    # Strictly this loopback endpoint: no HTTP_PROXY / system proxy and no redirects to elsewhere.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirects)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return []
             raw = resp.read(MAX_CDP_TARGETS_BYTES + 1)
@@ -279,9 +306,7 @@ def is_candidate_page_target(target: Dict[str, Any]) -> bool:
 
     page_url = str(target.get("url") or "").strip()
     title = str(target.get("title") or "")
-    if not page_url or page_url.startswith("devtools://") or "Launchpad" in title:
-        return False
-    return any(page_url.startswith(prefix) for prefix in ALLOWED_PAGE_PREFIXES)
+    return "Launchpad" not in title and is_trusted_page_url(page_url)
 
 
 class LoopbackWebSocketClient:
@@ -598,6 +623,7 @@ class CDPTargetSession:
         self._binding_sem = threading.BoundedSemaphore(MAX_CONCURRENT_BINDING_CALLS)
         self._eval_script_id: Optional[str] = None
         self._alive = False
+        self._revoked = False
         self._reader_thread: Optional[threading.Thread] = None
 
     @property
@@ -633,6 +659,8 @@ class CDPTargetSession:
                     self.close(cleanup_dom=False)
                     return False
 
+            if not self._verify_page_or_detach():
+                return False
             self.call("Runtime.addBinding", {"name": BINDING_NAME})
             add_res = self.call(
                 "Page.addScriptToEvaluateOnNewDocument",
@@ -648,10 +676,34 @@ class CDPTargetSession:
                 {"expression": self.injector_source, "returnByValue": False},
                 timeout=4.0,
             )
-            return True
+            return self._alive
         except Exception:
             self.close(cleanup_dom=False)
             return False
+
+    def _current_page_url(self) -> Optional[str]:
+        """Return the tab's top-level URL as the browser reports it (page script cannot spoof it)."""
+        res = self.call("Page.getFrameTree", {}, timeout=2.0)
+        node: Any = res
+        for key in ("result", "frameTree", "frame", "url"):
+            node = node.get(key) if isinstance(node, dict) else None
+        if isinstance(node, str) and node:
+            return node
+        # Unresponsive renderer or no frame tree: ask the browser process instead.
+        endpoint = urllib.parse.urlsplit(self.ws_url)
+        for tgt in fetch_cdp_targets(endpoint.hostname or "", int(endpoint.port or 0), timeout=2.0):
+            if str(tgt.get("id") or "") == self.target_id:
+                return str(tgt.get("url") or "")
+        return None
+
+    def _verify_page_or_detach(self) -> bool:
+        """Re-validate the attached page; detach (fail closed) unless it is still the App's origin."""
+        url = None if self._revoked else self._current_page_url()
+        if is_trusted_page_url(url) and not self._revoked:
+            return True
+        self._revoked = True
+        self.close(cleanup_dom=False)
+        return False
 
     def _prune_expired_pending_locked(self, now: Optional[float] = None) -> None:
         cur = time.monotonic() if now is None else now
@@ -714,6 +766,20 @@ class CDPTargetSession:
                         ev.set()
                     continue
 
+                if msg.get("method") == "Page.frameNavigated":
+                    params = msg.get("params")
+                    frame = params.get("frame") if isinstance(params, dict) else None
+                    if (
+                        isinstance(frame, dict)
+                        and not frame.get("parentId")
+                        and not is_trusted_page_url(frame.get("url"))
+                    ):
+                        # The tab left the App. Dropping the connection also removes our binding and
+                        # new-document script. (No CDP calls here: this thread reads their replies.)
+                        self._revoked = True
+                        break
+                    continue
+
                 if (
                     msg.get("method") == "Runtime.bindingCalled"
                     and isinstance(msg.get("params"), dict)
@@ -751,6 +817,8 @@ class CDPTargetSession:
             self._binding_sem.release()
 
     def _handle_binding_call(self, raw_payload: str) -> None:
+        if not self._verify_page_or_detach():
+            return
         req_id = ""
         try:
             if len(raw_payload.encode("utf-8", errors="ignore")) > MAX_BINDING_PAYLOAD_BYTES:
@@ -778,7 +846,8 @@ class CDPTargetSession:
                 "data": {"ok": False, "error": str(exc)},
             }
 
-        if not self._alive:
+        # Checked again: the action may have taken seconds and the reply can hold private data.
+        if not self._alive or not self._verify_page_or_detach():
             return
         reply_js = (
             json.dumps(reply, ensure_ascii=False)
@@ -836,7 +905,7 @@ class SettingsModalBridge:
         poll_interval: float = 4.0,
         verify_host: bool = True,
         port_files: Optional[Sequence[Path]] = None,
-        include_fallback_ports: bool = True,
+        include_fallback_ports: bool = False,
     ) -> None:
         self.store = store
         self.ui_dir = ui_dir
@@ -913,9 +982,15 @@ class SettingsModalBridge:
             for tgt in targets:
                 if self._stop_event.is_set():
                     break
+                tid = str(tgt.get("id") or "")
+                if not is_trusted_page_url(tgt.get("url")):
+                    with self._lock:
+                        moved = self._sessions.pop(tid, None)
+                    if moved is not None:
+                        moved.close(cleanup_dom=False)
+                    continue
                 if not is_candidate_page_target(tgt):
                     continue
-                tid = str(tgt.get("id") or "")
                 ws_url = str(tgt.get("webSocketDebuggerUrl") or "")
                 if not tid or not ws_url:
                     continue

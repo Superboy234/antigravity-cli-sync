@@ -12,6 +12,7 @@ import base64
 import functools
 import hashlib
 import json
+import os
 import re
 import socket
 import struct
@@ -20,6 +21,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from unittest import mock
@@ -649,6 +652,197 @@ class BridgeLifecycleTests(_BridgeCase):
         self.assertFalse(sessions[0].is_alive, "a session survived stop()")
         self.assertEqual(bridge.scan_once(), 0, "a stopped bridge must not attach again")
         self.assertEqual(len(sessions), 1)
+
+
+class TargetOriginPolicyTests(_BridgeCase):
+    """Only the App's own origins may ever receive the settings binding."""
+
+    ALLOWED = (
+        "vscode-file://vscode-app/c:/app/workbench.html",
+        "http://127.0.0.1:57309/c/123",
+        "https://127.0.0.1:57309/",
+        "http://localhost:3000/",
+        "http://LOCALHOST:3000/",
+        "HTTP://localhost/",
+        "http://[::1]:8080/c/1",
+    )
+    REFUSED = (
+        "http://localhost.evil.example/",
+        "http://127.0.0.1.evil.example/",
+        "https://127.0.0.1.evil.example/login",
+        "http://localhostevil.example/",
+        "http://localhost@evil.example/",
+        "http://127.0.0.1:80@evil.example/",
+        "http://user@127.0.0.1:5000/",
+        "http://evil.example\\@127.0.0.1/",
+        "http://localhost./",
+        "http://127.0.0.1./",
+        "http://127.0.0.2/",
+        "http://[::2]/",
+        "http://[::1/",
+        "http://localhost:99999/",
+        "http://local\thost/",
+        "https://evil.example/?u=http://localhost/",
+        "file:///c:/x.html",
+        "ftp://localhost/",
+        "data:text/html,x",
+        "about:blank",
+        "vscode-file.evil.example/",
+        "//localhost/",
+        "",
+    )
+
+    @staticmethod
+    def _target(url: Any) -> Dict[str, Any]:
+        ws_url = "ws://127.0.0.1:9333/devtools/page/X"  # only parsed, never connected to
+        return {"id": "X", "type": "page", "title": "Home", "url": url, "webSocketDebuggerUrl": ws_url}
+
+    def test_origin_table(self) -> None:
+        for url in self.ALLOWED:
+            with self.subTest(allowed=url):
+                self.assertTrue(bridge_mod.is_candidate_page_target(self._target(url)))
+        for url in self.REFUSED + (None, 7):
+            with self.subTest(refused=url):
+                self.assertFalse(bridge_mod.is_candidate_page_target(self._target(url)))
+
+    def test_well_known_ports_are_only_probed_on_request(self) -> None:
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("AGY_CDP_")}
+        with tempfile.TemporaryDirectory(prefix="agy_bridge_home_") as td, mock.patch.dict(os.environ, env, clear=True):
+            home = Path(td)
+            self.assertEqual(bridge_mod.discover_cdp_ports(home_dir=home, port_files=[]), [])
+            self.assertEqual(
+                bridge_mod.discover_cdp_ports(home_dir=home, port_files=[], include_fallback_ports=True),
+                [("127.0.0.1", 9222), ("127.0.0.1", 9223)],
+            )
+        self.assertFalse(bridge_mod.SettingsModalBridge(None, UI_DIR).include_fallback_ports)
+
+    def test_discovery_ignores_proxies_and_redirects(self) -> None:
+        hits: List[str] = []
+
+        def _serve(name: str, status: int, body: bytes, location: str = "") -> int:
+            class _Handler(BaseHTTPRequestHandler):
+                def log_message(self, *_args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:  # noqa: N802
+                    hits.append(name)
+                    self.send_response(status)
+                    if location:
+                        self.send_header("Location", location)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+
+            def _stop() -> None:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=5)
+
+            self.addCleanup(_stop)
+            return int(srv.server_address[1])
+
+        forged = json.dumps([self._target("http://127.0.0.1/")]).encode("utf-8")
+        elsewhere = _serve("elsewhere", 200, forged)
+        proxy = _serve("proxy", 200, forged)
+        direct = _serve("direct", 200, b"[]")
+        redirecting = _serve("redirecting", 302, b"", f"http://127.0.0.1:{elsewhere}/json/list")
+
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        env["HTTP_PROXY"] = env["http_proxy"] = f"http://127.0.0.1:{proxy}"
+        # urllib caches its global opener with the proxies it saw first; start from a clean one.
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(urllib.request, "_opener", None):
+            self.assertEqual(bridge_mod.fetch_cdp_targets("127.0.0.1", direct, timeout=20.0), [])
+            self.assertEqual(hits, ["direct"])
+        env = {k: v for k, v in env.items() if not k.lower().endswith("_proxy")}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(urllib.request, "_opener", None):
+            self.assertEqual(bridge_mod.fetch_cdp_targets("127.0.0.1", redirecting, timeout=20.0), [])
+        self.assertEqual(hits, ["direct", "redirecting"])
+
+
+class TargetRevalidationTests(_BridgeCase):
+    """Trust is re-checked per binding call and per navigation, not just once at attach time."""
+
+    EVIL = "http://localhost.evil.example/landing"
+
+    def _attached(self, **page_kwargs: Any) -> Any:
+        page, store = self._page(**page_kwargs), _RecordingStore()
+        session = self._session(page, store)
+        self.assertTrue(session.start())
+        page.call_binding("dispatch_action", {"n": "before"}, req_id="before")
+        self.assertTrue(_wait_until(lambda: page.reply("before") is not None))
+        store.dispatched.clear()
+        return page, store, session
+
+    def test_navigation_event_detaches(self) -> None:
+        page, store, session = self._attached()
+        page.url = self.EVIL
+        page.event("Page.frameNavigated", {"frame": {"id": "MAIN", "url": self.EVIL}})
+        page.call_binding("dispatch_action", {"n": "after"}, req_id="after")
+        self.assertTrue(_wait_until(lambda: not session.is_alive), "still attached to a foreign origin")
+        time.sleep(0.3)
+        self.assertEqual(store.dispatched, [])
+        self.assertIsNone(page.reply("after"))
+
+    def test_same_origin_and_subframe_navigation_stay_attached(self) -> None:
+        page, _store, session = self._attached()
+        page.url = f"http://127.0.0.1:{page.port}/c/2"
+        page.event("Page.frameNavigated", {"frame": {"id": "MAIN", "url": page.url}})
+        page.event("Page.frameNavigated", {"frame": {"id": "SUB", "parentId": "MAIN", "url": self.EVIL}})
+        page.call_binding("dispatch_action", {}, req_id="after")
+        self.assertTrue(_wait_until(lambda: page.reply("after") is not None))
+        self.assertTrue(session.is_alive)
+
+    def test_binding_call_is_refused_when_the_url_changed_without_an_event(self) -> None:
+        for frame_tree in (True, False):  # False: URL only available from /json/list
+            with self.subTest(frame_tree=frame_tree):
+                page, store, session = self._attached(frame_tree=frame_tree)
+                page.url = self.EVIL
+                page.call_binding("dispatch_action", {"n": "after"}, req_id="after")
+                self.assertTrue(_wait_until(lambda: not session.is_alive))
+                self.assertEqual(store.dispatched, [])
+                self.assertIsNone(page.reply("after"))
+
+    def test_unverifiable_url_fails_closed(self) -> None:
+        page, store, session = self._attached(frame_tree=False)
+        with mock.patch.object(bridge_mod, "fetch_cdp_targets", lambda *_a, **_k: []):
+            page.call_binding("dispatch_action", {}, req_id="after")
+            self.assertTrue(_wait_until(lambda: not session.is_alive))
+        self.assertEqual(store.dispatched, [])
+
+    def test_result_is_not_delivered_to_a_page_that_navigated_meanwhile(self) -> None:
+        page, store, session = self._attached()
+        store.gate.clear()
+        page.call_binding("dispatch_action", {}, req_id="slow")
+        self.assertTrue(_wait_until(lambda: store.active == 1))
+        page.url = self.EVIL
+        store.gate.set()
+        self.assertTrue(_wait_until(lambda: not session.is_alive))
+        self.assertIsNone(page.reply("slow"), "private data was evaluated into a foreign page")
+
+    def test_page_that_moved_before_attach_never_gets_the_binding(self) -> None:
+        page = self._page()
+        session = self._session(page)
+        page.url = self.EVIL  # navigated between /json/list and the WebSocket attach
+        self.assertFalse(session.start())
+        self.assertFalse(session.is_alive)
+        self.assertNotIn("Runtime.addBinding", page.methods())
+        self.assertNotIn("Page.addScriptToEvaluateOnNewDocument", page.methods())
+
+    def test_scan_detaches_a_moved_target_and_reattaches_when_it_returns(self) -> None:
+        page = self._page()
+        home = page.url
+        bridge = self._bridge(page.port, _RecordingStore())
+        self.assertEqual(bridge.scan_once(), 1)
+        page.url = self.EVIL
+        self.assertEqual(bridge.scan_once(), 0)
+        self.assertEqual(bridge.attached_target_ids, [])
+        page.url = home
+        self.assertEqual(bridge.scan_once(), 1)
 
 
 if __name__ == "__main__":
