@@ -154,79 +154,157 @@ function makeStyle() {
   };
 }
 
-function makeClassList() {
-  const set = new Set();
-  return {
-    add: (...names) => names.forEach((n) => set.add(n)),
-    remove: (...names) => names.forEach((n) => set.delete(n)),
-    contains: (n) => set.has(n),
-    toggle(n, force) {
-      const on = force === undefined ? !set.has(n) : Boolean(force);
-      if (on) set.add(n);
-      else set.delete(n);
-      return on;
-    },
-  };
+const camelToData = (k) => `data-${String(k).replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+
+// Selector subset: comma lists, descendant combinators and compounds made of a tag,
+// #id, .class, [attr], [attr="v"], [attr^="v"] and [attr*="v"]. Anything else throws.
+function matchesCompound(el, compound) {
+  const re = /([a-zA-Z][\w-]*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:([\^*]?=)"([^"]*)")?\]/y;
+  let at = 0;
+  while (at < compound.length) {
+    re.lastIndex = at;
+    const m = re.exec(compound);
+    assert(m && (m[1] === undefined || at === 0), `selector not supported by the stub: ${compound}`);
+    at = re.lastIndex;
+    if (m[1] !== undefined && el.tagName !== m[1].toUpperCase()) return false;
+    if (m[2] !== undefined && el.id !== m[2]) return false;
+    if (m[3] !== undefined && !el.classList.contains(m[3])) return false;
+    if (m[4] !== undefined) {
+      const v = el.getAttribute(m[4]);
+      if (v === null) return false;
+      if (m[5] === '=' && v !== m[6]) return false;
+      if (m[5] === '^=' && !v.startsWith(m[6])) return false;
+      if (m[5] === '*=' && !v.includes(m[6])) return false;
+    }
+  }
+  return true;
+}
+
+function matchesSelector(el, selector) {
+  return String(selector)
+    .split(',')
+    .some((part) => {
+      const chain = part.trim().split(/\s+(?![^[]*\])/);
+      if (!matchesCompound(el, chain.pop())) return false;
+      let up = el.parentElement;
+      while (chain.length) {
+        while (up && !matchesCompound(up, chain[chain.length - 1])) up = up.parentElement;
+        if (!up) return false;
+        chain.pop();
+        up = up.parentElement;
+      }
+      return true;
+    });
 }
 
 function makeElement(tag, id) {
   const attrs = new Map();
-  let text = '';
+  let nodes = []; // child elements and text nodes, in order
+  const isElement = (n) => Boolean(n && n.tagName);
+  const detach = (n) => {
+    if (n.parentElement) n.parentElement._drop(n);
+  };
+  const classes = () => el.className.split(/\s+/).filter(Boolean);
+  const sibling = (step) => {
+    const list = el.parentElement ? el.parentElement.children : [];
+    return list[list.indexOf(el) + step] || null;
+  };
   const el = makeEventTarget({
     tagName: String(tag || 'div').toUpperCase(),
     id: id || '',
-    children: [],
     options: [],
     parentElement: null,
-    isConnected: true,
+    isRoot: false,
     value: '',
     checked: false,
     disabled: false,
     className: '',
     scrollTop: 0,
-    childElementCount: 0,
     style: makeStyle(),
-    dataset: {},
-    classList: makeClassList(),
-    appendChild(child) {
-      el.children.push(child);
-      if (child && typeof child === 'object') child.parentElement = el;
+    dataset: new Proxy(
+      {},
+      {
+        get: (_t, k) => (typeof k === 'string' && attrs.has(camelToData(k)) ? attrs.get(camelToData(k)) : undefined),
+        set: (_t, k, v) => {
+          attrs.set(camelToData(k), String(v));
+          return true;
+        },
+        deleteProperty: (_t, k) => {
+          attrs.delete(camelToData(k));
+          return true;
+        },
+      }
+    ),
+    classList: {
+      add: (...names) => {
+        el.className = [...new Set([...classes(), ...names])].join(' ');
+      },
+      remove: (...names) => {
+        el.className = classes().filter((n) => !names.includes(n)).join(' ');
+      },
+      contains: (n) => classes().includes(n),
+      toggle(n, force) {
+        const on = force === undefined ? !classes().includes(n) : Boolean(force);
+        el.classList[on ? 'add' : 'remove'](n);
+        return on;
+      },
+    },
+    _drop(child) {
+      nodes = nodes.filter((n) => n !== child);
+      child.parentElement = null;
+    },
+    insertBefore(child, ref) {
+      detach(child);
+      const at = ref ? nodes.indexOf(ref) : nodes.length;
+      assert(at >= 0, 'insertBefore: the reference node is not a child');
+      nodes.splice(at, 0, child);
+      child.parentElement = el;
       return child;
     },
-    remove() {
-      el.isConnected = false;
-    },
+    appendChild: (child) => el.insertBefore(child, null),
+    remove: () => detach(el),
     setAttribute(k, v) {
-      attrs.set(String(k), String(v));
+      if (k === 'id') el.id = String(v);
+      else if (k === 'class') el.className = String(v);
+      else attrs.set(String(k), String(v));
     },
     getAttribute(k) {
+      if (k === 'id') return el.id || null;
+      if (k === 'class') return el.className || null;
       return attrs.has(String(k)) ? attrs.get(String(k)) : null;
     },
     removeAttribute(k) {
       attrs.delete(String(k));
     },
-    hasAttribute(k) {
-      return attrs.has(String(k));
+    hasAttribute: (k) => el.getAttribute(k) !== null,
+    matches: (sel) => matchesSelector(el, sel),
+    closest(sel) {
+      let up = el;
+      while (up && !matchesSelector(up, sel)) up = up.parentElement;
+      return up;
     },
-    querySelector() {
-      return null;
-    },
-    querySelectorAll() {
-      return [];
-    },
-    closest() {
-      return null;
-    },
+    querySelectorAll: (sel) => findAll(el, (n) => matchesSelector(n, sel)),
+    querySelector: (sel) => el.querySelectorAll(sel)[0] || null,
     focus() {},
     select() {},
   });
-  // Like the DOM: assigning textContent replaces every child.
+  const derived = {
+    children: () => nodes.filter(isElement),
+    childElementCount: () => nodes.filter(isElement).length,
+    firstElementChild: () => nodes.find(isElement) || null,
+    previousElementSibling: () => sibling(-1),
+    nextElementSibling: () => sibling(1),
+    isConnected: () => el.isRoot || Boolean(el.parentElement && el.parentElement.isConnected),
+  };
+  for (const [name, get] of Object.entries(derived)) Object.defineProperty(el, name, { enumerable: true, get });
+  // Like the DOM: assigning textContent replaces every child with one text node.
   Object.defineProperty(el, 'textContent', {
     enumerable: true,
-    get: () => text,
+    get: () => nodes.map((n) => n.textContent).join(''),
     set: (value) => {
-      text = value === null || value === undefined ? '' : String(value);
-      el.children.length = 0;
+      for (const n of [...nodes]) el._drop(n);
+      const text = value === null || value === undefined ? '' : String(value);
+      if (text) nodes.push({ nodeType: 3, textContent: text, parentElement: el });
     },
   });
   return el;
@@ -234,10 +312,8 @@ function makeElement(tag, id) {
 
 function findAll(root, pred, out = []) {
   for (const child of (root && root.children) || []) {
-    if (child && typeof child === 'object') {
-      if (pred(child)) out.push(child);
-      findAll(child, pred, out);
-    }
+    if (pred(child)) out.push(child);
+    findAll(child, pred, out);
   }
   return out;
 }
@@ -248,9 +324,12 @@ function findAll(root, pred, out = []) {
 function makeDocument({ autoCreate }) {
   const byId = new Map();
   const lookups = { count: 0 };
+  const root = makeElement('html');
+  root.isRoot = true;
   const doc = makeEventTarget({
-    documentElement: makeElement('html'),
-    body: makeElement('body'),
+    documentElement: root,
+    head: root.appendChild(makeElement('head')),
+    body: root.appendChild(makeElement('body')),
     activeElement: null,
     visibilityState: 'visible',
     byId,
@@ -258,8 +337,9 @@ function makeDocument({ autoCreate }) {
     getElementById(id) {
       lookups.count += 1;
       if (byId.has(id)) return byId.get(id);
-      if (!autoCreate) return null;
+      if (!autoCreate) return findAll(root, (n) => n.id === id)[0] || null;
       const el = makeElement('div', id);
+      el.isRoot = true;
       byId.set(id, el);
       return el;
     },
@@ -272,13 +352,13 @@ function makeDocument({ autoCreate }) {
     createTextNode(text) {
       return { nodeType: 3, textContent: String(text) };
     },
-    querySelector() {
+    querySelector(sel) {
       lookups.count += 1;
-      return null;
+      return root.querySelector(sel);
     },
-    querySelectorAll() {
+    querySelectorAll(sel) {
       lookups.count += 1;
-      return [];
+      return root.querySelectorAll(sel);
     },
   });
   return doc;
@@ -556,7 +636,7 @@ function loadInjector({ binding = true, bindingThrows = false } = {}) {
     // issues (and the boot timestamp request) from the fixture, and start from idle.
     // With pane=true the tab's pane element exists, so renderPane() really renders.
     async openTab({ pane = false } = {}) {
-      if (pane) doc.byId.set(PANE_ID, makeElement('div', PANE_ID));
+      if (pane && !doc.getElementById(PANE_ID)) doc.body.appendChild(makeElement('div', PANE_ID));
       env.api.setTabOpen(true);
       await flush();
       for (const call of env.pending('get_display_timestamps')) {
@@ -572,8 +652,8 @@ function loadInjector({ binding = true, bindingThrows = false } = {}) {
       vm.runInContext(source, context, { filename: 'settings_modal_injector.js' });
       return win.__injTest;
     },
-    pane: () => doc.byId.get(PANE_ID) || null,
-    buttons: (label) => findAll(doc.byId.get(PANE_ID), (n) => n.tagName === 'BUTTON' && n.textContent === label),
+    pane: () => doc.getElementById(PANE_ID),
+    buttons: (label) => findAll(doc.getElementById(PANE_ID), (n) => n.tagName === 'BUTTON' && n.textContent === label),
   };
   return env;
 }
