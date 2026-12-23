@@ -75,6 +75,8 @@ WATCH_LOCK_FILENAME = "cli_sync_watch.lock"
 MAX_CONFIG_BYTES = 4 * 1024 * 1024  # 4 MiB (config + App project registry JSON)
 MAX_PBTXT_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_IMPORT_MAP_BYTES = 32 * 1024 * 1024  # 32 MiB
+STEP_UPDATE_BATCH_ROWS = 500
+STEP_UPDATE_BATCH_BYTES = 8 * 1024 * 1024  # 8 MiB
 MAX_ACTION_REQUEST_BYTES = 1024 * 1024  # 1 MiB
 MAX_RPC_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_PREVIEW_CHARS = 512
@@ -185,6 +187,18 @@ def _read_text_prefix(path: Path, *, max_bytes: int) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """os.replace() that waits out a brief use by another process (Windows: reader, virus scan)."""
+    for attempt in range(6):
+        try:
+            os.replace(str(src), str(dst))
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.01 * (2**attempt))
+
+
 def _atomic_write_text(path: Path, text: str, *, durable: bool = True) -> None:
     """Atomically replace `path` with UTF-8 `text` (LF newlines, no BOM).
 
@@ -203,17 +217,7 @@ def _atomic_write_text(path: Path, text: str, *, durable: bool = True) -> None:
             if durable:
                 fh.flush()
                 os.fsync(fh.fileno())
-        last_err: Optional[OSError] = None
-        for attempt in range(6):
-            try:
-                os.replace(str(tmp), str(path))
-                return
-            except PermissionError as exc:
-                # Windows: the destination is briefly open in another process (reader / AV scan).
-                last_err = exc
-                time.sleep(0.01 * (2**attempt))
-        assert last_err is not None
-        raise last_err
+        _replace_with_retry(tmp, path)
     except BaseException:
         try:
             os.unlink(str(tmp))
@@ -1872,6 +1876,29 @@ def _build_rpc_annotations(
     return ann
 
 
+def _replace_app_db(new_db: Path, final_db: Path) -> None:
+    """Move a finished database into place, without the leftover WAL of the one it replaces.
+
+    SQLite would apply that WAL to the new file. It is set aside first and put back if the
+    swap fails, because until then it still belongs to the old database.
+    """
+    wal, aside = Path(f"{final_db}-wal"), Path(f"{new_db}-oldwal")
+    had_wal = wal.exists()
+    if had_wal:
+        _replace_with_retry(wal, aside)
+    try:
+        _replace_with_retry(new_db, final_db)
+    except BaseException:
+        if had_wal:
+            _replace_with_retry(aside, wal)
+        raise
+    for leftover in (aside, Path(f"{final_db}-shm")):
+        try:
+            leftover.unlink()
+        except OSError:
+            pass
+
+
 def clone_or_update_conversation(
     old_uuid: str,
     src_db: Path,
@@ -1911,7 +1938,7 @@ def clone_or_update_conversation(
 
     app_convs = app_dir / "conversations"
     app_convs.mkdir(parents=True, exist_ok=True)
-    tmp_db = app_convs / f".{app_uuid}.{os.getpid()}.db.tmp"
+    tmp_db = app_convs / f".{app_uuid}.{os.getpid()}.{uuid.uuid4().hex[:12]}.db.tmp"
     final_db = app_convs / f"{app_uuid}.db"
 
     src_ann = cli_dir / "annotations" / f"{old_uuid}.pbtxt"
@@ -1969,58 +1996,64 @@ def clone_or_update_conversation(
             if has_meta or has_payload:
                 sel_meta = "metadata" if has_meta else "NULL"
                 sel_payload = "step_payload" if has_payload else "NULL"
-                pending_updates: List[Tuple[Any, ...]] = []
-                for rowid, meta_blob, payload_blob in con.execute(
-                    f"SELECT rowid, {sel_meta}, {sel_payload} FROM steps"
-                ):
-                    new_meta = meta_blob
-                    new_payload = payload_blob
-                    changed = False
-                    if meta_blob:
-                        m_bytes = bytes(meta_blob)
-                        shifted_m, m_sec = shift_nested_timestamp_fields(
-                            m_bytes,
-                            STEP_METADATA_TIMESTAMP_FIELDS,
-                            shift_seconds,
-                            min_epoch=MIN_TIMESTAMP_EPOCH,
-                        )
-                        if m_sec > max_ts_sec:
-                            max_ts_sec = m_sec
-                        if shift_seconds > 0 and shifted_m != m_bytes:
-                            new_meta = shifted_m
-                            changed = True
-                    if payload_blob:
-                        p_bytes = bytes(payload_blob)
-                        shifted_p, p_sec = shift_step_payload_timestamps(
-                            p_bytes,
-                            STEP_METADATA_TIMESTAMP_FIELDS,
-                            shift_seconds,
-                            metadata_field=STEP_PAYLOAD_METADATA_FIELD,
-                            min_epoch=MIN_TIMESTAMP_EPOCH,
-                        )
-                        if p_sec > max_ts_sec:
-                            max_ts_sec = p_sec
-                        if shift_seconds > 0 and shifted_p != p_bytes:
-                            new_payload = shifted_p
-                            changed = True
-                    if changed:
-                        if has_meta and has_payload:
-                            pending_updates.append((new_meta, new_payload, rowid))
-                        elif has_meta:
-                            pending_updates.append((new_meta, rowid))
-                        elif has_payload:
-                            pending_updates.append((new_payload, rowid))
-
-                if pending_updates:
-                    if has_meta and has_payload:
-                        con.executemany(
-                            "UPDATE steps SET metadata = ?, step_payload = ? WHERE rowid = ?",
-                            pending_updates,
-                        )
-                    elif has_meta:
-                        con.executemany("UPDATE steps SET metadata = ? WHERE rowid = ?", pending_updates)
-                    elif has_payload:
-                        con.executemany("UPDATE steps SET step_payload = ? WHERE rowid = ?", pending_updates)
+                set_cols = ", ".join(
+                    f"{col} = ?" for col, there in (("metadata", has_meta), ("step_payload", has_payload)) if there
+                )
+                # Rewritten in batches: the payloads of a long conversation do not fit in memory comfortably.
+                last_rowid: Optional[int] = None
+                while True:
+                    pending_updates: List[Tuple[Any, ...]] = []
+                    bytes_pending = 0
+                    cur = con.execute(
+                        f"SELECT rowid, {sel_meta}, {sel_payload} FROM steps "
+                        f"{'' if last_rowid is None else 'WHERE rowid > ?'} ORDER BY rowid",
+                        () if last_rowid is None else (last_rowid,),
+                    )
+                    for rowid, meta_blob, payload_blob in cur:
+                        last_rowid = rowid
+                        new_meta = meta_blob
+                        new_payload = payload_blob
+                        changed = False
+                        if meta_blob:
+                            m_bytes = bytes(meta_blob)
+                            shifted_m, m_sec = shift_nested_timestamp_fields(
+                                m_bytes,
+                                STEP_METADATA_TIMESTAMP_FIELDS,
+                                shift_seconds,
+                                min_epoch=MIN_TIMESTAMP_EPOCH,
+                            )
+                            if m_sec > max_ts_sec:
+                                max_ts_sec = m_sec
+                            if shift_seconds > 0 and shifted_m != m_bytes:
+                                new_meta = shifted_m
+                                changed = True
+                        if payload_blob:
+                            p_bytes = bytes(payload_blob)
+                            shifted_p, p_sec = shift_step_payload_timestamps(
+                                p_bytes,
+                                STEP_METADATA_TIMESTAMP_FIELDS,
+                                shift_seconds,
+                                metadata_field=STEP_PAYLOAD_METADATA_FIELD,
+                                min_epoch=MIN_TIMESTAMP_EPOCH,
+                            )
+                            if p_sec > max_ts_sec:
+                                max_ts_sec = p_sec
+                            if shift_seconds > 0 and shifted_p != p_bytes:
+                                new_payload = shifted_p
+                                changed = True
+                        if changed:
+                            values = [v for v, there in ((new_meta, has_meta), (new_payload, has_payload)) if there]
+                            pending_updates.append((*values, rowid))
+                            bytes_pending += sum(len(v) for v in values if v)
+                        if len(pending_updates) >= STEP_UPDATE_BATCH_ROWS or bytes_pending >= STEP_UPDATE_BATCH_BYTES:
+                            break
+                    else:
+                        last_rowid = None  # reached the end of the table
+                    cur.close()
+                    if pending_updates:
+                        con.executemany(f"UPDATE steps SET {set_cols} WHERE rowid = ?", pending_updates)
+                    if last_rowid is None:
+                        break
 
             con.commit()
         finally:
@@ -2090,7 +2123,7 @@ def clone_or_update_conversation(
 
         if is_new_clone:
             write_side_files()
-        tmp_db.replace(final_db)
+        _replace_app_db(tmp_db, final_db)
         replaced = True
         if not is_new_clone:
             try:
