@@ -32,6 +32,7 @@ UI_DIR = REPO_ROOT / "ui"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import settings_modal_bridge  # noqa: E402
 import settings_ui  # noqa: E402
 
 
@@ -533,6 +534,91 @@ class ConfigSaveLockingTests(_IsolatedStoreCase):
                 settings_ui.atomic_write_json(target, {"ok": False})
         self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": True})
         self.assertEqual([p.name for p in self.app_dir.iterdir() if p.name.endswith(".tmp")], [])
+
+
+class UnusableConfigTests(_IsolatedServerCase):
+    """A config file the server cannot use may hold settings worth keeping."""
+
+    BROKEN = b'{"interval": 7, "filters": {"max_imported_total": 40},,}'
+
+    def setUp(self) -> None:
+        self.server = self._start_server()
+        self.store = self.server.store
+        self.config_path = self.store.config_path
+        self.good = dict(settings_ui.default_config(), interval=9.0)
+        self.writes = (
+            ("PUT", "/api/config", json.dumps(self.good).encode("utf-8")),
+            ("POST", "/api/config/reset", b"{}"),
+        )
+        silence = mock.patch.object(sys, "stderr", io.StringIO())
+        silence.start()
+        self.addCleanup(silence.stop)
+
+    def request(self, method: str, path: str, body: Optional[bytes]) -> Tuple[int, Dict[str, Any]]:
+        status, _, data = _http_request(
+            self.server.bound_port, method, path, body=body, headers={"X-Sidecar-Token": self.server.auth_token}
+        )
+        return status, json.loads(data.decode("utf-8"))
+
+    def copies(self) -> List[bytes]:
+        return sorted(p.read_bytes() for p in self.config_path.parent.glob("*.unusable-*"))
+
+    def test_save_and_reset_keep_every_unusable_file(self) -> None:
+        contents = []
+        with mock.patch.object(settings_ui.time, "strftime", return_value="20260101-000000"):  # same second
+            for method, path, body in self.writes:
+                for broken in (self.BROKEN, b"\xff\xfe not text", b"[]", b'{"interval": "often"}'):
+                    contents.append(broken + b" " * len(contents))
+                    self.config_path.write_bytes(contents[-1])
+                    status, reply = self.request(method, path, body)
+                    self.assertEqual((status, reply["ok"]), (200, True), (path, broken))
+                    self.assertIsNone(settings_ui.load_config_safe(self.config_path)[2])
+                    self.assertEqual(self.copies(), sorted(contents))
+
+    def test_closed_log_does_not_fail_the_save(self) -> None:
+        self.config_path.write_bytes(self.BROKEN)
+        log = mock.Mock()
+        log.write.side_effect = BrokenPipeError("log closed")
+        with mock.patch.object(sys, "stderr", log):
+            _saved, errors = self.store.save_config(self.good)
+        self.assertEqual((errors, self.copies()), ([], [self.BROKEN]))
+
+    def test_usable_or_missing_file_leaves_no_copy(self) -> None:
+        for _ in range(2):
+            for method, path, body in self.writes:
+                self.assertEqual(self.request(method, path, body)[0], 200)
+        self.assertEqual(self.copies(), [])
+
+    def test_nothing_is_written_when_the_copy_fails(self) -> None:
+        self.config_path.write_bytes(self.BROKEN)
+        with mock.patch("shutil.copyfileobj", side_effect=OSError("disk full")):
+            for method, path, body in self.writes:
+                status, reply = self.request(method, path, body)
+                self.assertEqual((status, reply["ok"]), (500, False), path)
+                self.assertIn("disk full", reply["error"])
+            for method, payload in (("save_config", self.good), ("reset_config", {})):
+                status, reply = settings_modal_bridge.handle_bridge_rpc(self.store, method, payload)
+                self.assertEqual((status, reply["ok"]), (500, False), method)
+        self.assertEqual(self.config_path.read_bytes(), self.BROKEN)
+        self.assertEqual(self.copies(), [], "no half copy stays behind")
+
+    def test_failed_write_is_answered_and_changes_nothing(self) -> None:
+        settings_ui.atomic_write_json(self.config_path, self.good)
+        before = self.config_path.read_bytes()
+        with mock.patch.object(settings_ui, "atomic_write_json", side_effect=PermissionError("in use")):
+            for method, path, body in self.writes:
+                status, reply = self.request(method, path, body)
+                self.assertEqual((status, reply["ok"]), (500, False), path)
+                self.assertIn("in use", reply["error"])
+        self.assertEqual(self.config_path.read_bytes(), before)
+
+    def test_put_without_a_json_object_changes_nothing(self) -> None:
+        settings_ui.atomic_write_json(self.config_path, self.good)
+        before = self.config_path.read_bytes()
+        for body in (None, b"", b" ", b"null", b"[]", b'"x"', b"1", b"{nope"):
+            status, reply = self.request("PUT", "/api/config", body)
+            self.assertEqual((status, reply["ok"]), (400, False), body)
+            self.assertEqual(self.config_path.read_bytes(), before, body)
 
 
 class ConfigLockHttpTests(_IsolatedServerCase):

@@ -29,6 +29,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -512,6 +513,41 @@ def load_config_safe(config_path: Path) -> Tuple[Dict[str, Any], bool, Optional[
     if errors:
         return merged, True, "; ".join(errors)
     return normalized, True, None
+
+
+def keep_unusable_config(config_path: Path) -> Optional[Path]:
+    """Copy a config file that cannot be used beside it, before it is replaced.
+
+    Returns the copy, or None when the file is fine or missing. Raises OSError when no copy
+    could be made; the caller must not write then.
+    """
+    _cfg, exists, err = load_config_safe(config_path)
+    if not exists or err is None:
+        return None
+    base = f"{config_path.name}.unusable-{time.strftime('%Y%m%d-%H%M%S')}"
+    for n in range(100):
+        copy = config_path.with_name(base + (f"-{n}" if n else ""))
+        try:
+            out = open(copy, "xb")  # never replaces an earlier copy
+        except FileExistsError:
+            continue
+        try:
+            with out, open(config_path, "rb") as src:
+                shutil.copyfileobj(src, out)
+                out.flush()
+                os.fsync(out.fileno())
+        except BaseException:
+            try:
+                copy.unlink()
+            except OSError:
+                pass
+            raise
+        try:
+            print(f"[WARN] {config_path.name} was not usable ({err}); kept as {copy.name}", file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass  # nobody reads the log any more; the copy is what counts
+        return copy
+    raise OSError(f"no free name for a copy of {config_path.name}")
 
 
 def _unescape_pbtxt_str(raw: str) -> str:
@@ -1091,6 +1127,7 @@ class SettingsStore:
             return None, errors
         with self._config_lock:
             with CrossProcessFileLock(self.config_lock_path):
+                keep_unusable_config(self.config_path)
                 atomic_write_json(self.config_path, normalized)
         return normalized, []
 
@@ -1098,6 +1135,7 @@ class SettingsStore:
         cfg = default_config()
         with self._config_lock:
             with CrossProcessFileLock(self.config_lock_path):
+                keep_unusable_config(self.config_path)
                 atomic_write_json(self.config_path, cfg)
         return cfg
 
@@ -1953,7 +1991,8 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
             cache_control="no-store",
         )
 
-    def _read_json_body(self) -> Tuple[Optional[Any], Optional[Tuple[int, str]]]:
+    def _read_json_body(self, *, required: bool = False) -> Tuple[Optional[Any], Optional[Tuple[int, str]]]:
+        missing = (HTTPStatus.BAD_REQUEST, "Request body is required")
         transfer_enc = (self.headers.get("Transfer-Encoding") or "").strip()
         if transfer_enc:
             return None, (HTTPStatus.LENGTH_REQUIRED, "Transfer-Encoding is not supported; provide Content-Length")
@@ -1963,7 +2002,7 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
             return None, (HTTPStatus.BAD_REQUEST, "Duplicate Content-Length headers")
         raw_len = cl_values[0].strip() if cl_values else None
         if raw_len is None:
-            return {}, None
+            return (None, missing) if required else ({}, None)
         if not raw_len.isascii() or not raw_len.isdigit():
             return None, (HTTPStatus.BAD_REQUEST, "Invalid Content-Length header")
         # Compare digit counts first: int() refuses very long digit strings (ValueError since 3.11).
@@ -1971,7 +2010,7 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
             return None, (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body exceeds 256 KiB limit")
         length = int(raw_len)
         if length == 0:
-            return {}, None
+            return (None, missing) if required else ({}, None)
 
         chunks: List[bytes] = []
         remaining = length
@@ -2156,7 +2195,7 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
 
         path = parsed.path
         if path == "/api/config":
-            body, body_err = self._read_json_body()
+            body, body_err = self._read_json_body(required=True)  # nothing would mean all defaults
             if body_err is not None:
                 self._send_json(body_err[0], {"ok": False, "error": body_err[1]})
                 return
@@ -2164,6 +2203,12 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
                 saved, errors = self.server.store.save_config(body)
             except TimeoutError as exc:
                 self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
+                return
+            except OSError as exc:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"ok": False, "error": f"Config not changed: {exc}"},
+                )
                 return
             if errors or saved is None:
                 self._send_json(
@@ -2188,6 +2233,12 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
                 cfg = self.server.store.reset_config()
             except TimeoutError as exc:
                 self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
+                return
+            except OSError as exc:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"ok": False, "error": f"Config not changed: {exc}"},
+                )
                 return
             self._send_json(
                 HTTPStatus.OK,

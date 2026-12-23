@@ -34,6 +34,7 @@ The config file, import map and command line stay compatible with 1.2.0.
 - The settings page allows a direct sync 180 seconds instead of 30.
 - The Settings dialog no longer takes away text while you are typing.
 - Requests to the App never go through a proxy.
+- Saving or resetting the settings keeps a copy of a config file that cannot be read (`cli_sync_config.json.unusable-<time>`), and changes nothing if that fails.
 - The settings pages ignore outdated answers and do not run two writing actions at once.
 - The Settings dialog bridge only talks to the App's own pages and detaches when a window navigates elsewhere.
 

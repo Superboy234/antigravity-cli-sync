@@ -553,6 +553,8 @@ def handle_bridge_rpc(
             saved, errors = store.save_config(payload)
         except TimeoutError as exc:
             return 503, {"ok": False, "error": str(exc)}
+        except OSError as exc:
+            return 500, {"ok": False, "error": f"Config not changed: {exc}"}
         if errors or saved is None:
             return 400, {"ok": False, "error": "; ".join(errors), "errors": errors}
         return 200, {"ok": True, "config": saved}
@@ -562,6 +564,8 @@ def handle_bridge_rpc(
             cfg = store.reset_config()
         except TimeoutError as exc:
             return 503, {"ok": False, "error": str(exc)}
+        except OSError as exc:
+            return 500, {"ok": False, "error": f"Config not changed: {exc}"}
         return 200, {"ok": True, "config": cfg}
 
     if method == "get_imported":
