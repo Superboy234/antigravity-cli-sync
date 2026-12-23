@@ -300,6 +300,7 @@ function makeElement(tag, id) {
   // Like the DOM: assigning textContent replaces every child with one text node.
   Object.defineProperty(el, 'textContent', {
     enumerable: true,
+    configurable: true,
     get: () => nodes.map((n) => n.textContent).join(''),
     set: (value) => {
       for (const n of [...nodes]) el._drop(n);
@@ -912,6 +913,13 @@ class FrontendSyntaxAndStaticAuditTests(unittest.TestCase):
             text = raw.decode("utf-8")
             for rx in leaked_path_patterns:
                 self.assertEqual(rx.findall(text), [], f"Absolute user path leaked into {name}")
+
+    def test_every_element_the_settings_page_looks_up_exists_in_the_markup(self) -> None:
+        script = (UI_DIR / "app.js").read_text(encoding="utf-8")
+        markup = (UI_DIR / "index.html").read_text(encoding="utf-8")
+        used = set(re.findall(r"\$\('([\w-]+)'\)", script))
+        self.assertGreater(len(used), 20)
+        self.assertEqual(used - set(re.findall(r'\bid="([^"]+)"', markup)), set())
 
     def test_modal_injector_has_no_unsafe_dom_sinks_or_remote_urls(self) -> None:
         text = (UI_DIR / "settings_modal_injector.js").read_text(encoding="utf-8")
@@ -2137,6 +2145,24 @@ class ModalInjectorLifecycleTests(NodeScenarioTestCase):
             assert.strictEqual(st.activeSidebar, null);
             assert.strictEqual(st.boundSidebarNav, null);
         """,
+        "closing_the_dialog_releases_it_every_time": r"""
+            const inj = h.loadInjector();
+            for (let i = 0; i < 10; i += 1) {
+              const ui = inj.openSettings();
+              inj.settle();
+              ui.sidebar.querySelector('#cli-sync-settings-nav-btn').dispatch('click');
+              if (i % 2) {
+                ui.removeNav(); // closed in the middle of a search
+                inj.settle();
+              }
+              ui.dialog.remove();
+              inj.settle();
+              assert.strictEqual(ui.sidebar.listenerCount('click') + ui.sidebar.listenerCount('keydown'), 0);
+              assert.strictEqual(inj.api.state.activeDlg, null);
+              assert.strictEqual(inj.api.state.pollTimer, null, 'the status poll stops with the dialog');
+            }
+            assert.strictEqual(inj.timers.count((t) => t.kind === 'interval'), 2, 'only the sidebar intervals remain');
+        """,
         "injecting_again_replaces_the_previous_instance": r"""
             const inj = h.loadInjector();
             const ui = inj.openSettings();
@@ -2307,6 +2333,59 @@ class ModalInjectorSettingsNavTests(NodeScenarioTestCase):
             for (const id of ['ag-settings-nav-divider', 'ag-theme-nav-wrap']) inj.doc.getElementById(id).remove();
             inj.api.tryMountInSettingsModal();
             assert.deepStrictEqual(order(ui), ['Agent', 'Models', DIV, NAV]);
+        """,
+    }
+
+
+class ModalInjectorSidebarRowTests(NodeScenarioTestCase):
+    """ui/settings_modal_injector.js: restored relative times in the conversation list."""
+
+    SCENARIOS = {
+        "rows_without_a_time_are_left_alone": r"""
+            const inj = h.loadInjector();
+            const make = (tag, cls, parent, text) => {
+              const n = parent.appendChild(inj.doc.createElement(tag));
+              n.className = cls;
+              if (text) n.textContent = text;
+              return n;
+            };
+            const list = make('div', '', inj.doc.body);
+            list.setAttribute('data-testid', 'conversation-list-sidebar');
+            const row = (cid) => {
+              const r = make('div', '', list);
+              r.setAttribute('data-testid', 'conversation-row-sidebar');
+              r.setAttribute('data-cascade-id', cid);
+              make('div', 'truncate', r, `title ${cid}`);
+              return r;
+            };
+            // App 2.43 renders no time element at all when it has no timestamp.
+            const bare = row('no-time');
+            const timed = make('span', 'min-w-4 text-right tabular-nums', row('timed'), '10y');
+            const counted = make('span', 'tabular-nums', row('count-only'), '3 / 7');
+            const nested = make('span', 'text-right tabular-nums', row('nested'));
+            make('b', '', nested, '10y');
+            const native = make('span', 'text-right tabular-nums', row('native'), '5m');
+
+            const ago = Math.floor(Date.now() / 1000) - 2 * 3600 - 60;
+            const map = { 'no-time': ago, timed: ago, 'count-only': ago, nested: ago, 'not-in-the-list': ago };
+            inj.reply(inj.pending('get_display_timestamps')[0], { enabled: true, sort_to_bottom: true, map });
+            await h.flush();
+            inj.settle();
+            assert.strictEqual(timed.textContent, '2h', 'rows after the bare one are still processed');
+            assert.strictEqual(bare.children.length, 1, 'no time element is invented');
+            assert.strictEqual(bare.textContent, 'title no-time');
+            assert.strictEqual(counted.textContent, '3 / 7', 'another number is not mistaken for a time');
+            assert.strictEqual(nested.children.length, 1, 'an element with children is not flattened');
+            assert.strictEqual(native.textContent, '5m');
+
+            // The time element may appear later, and disappear again.
+            const late = make('span', 'text-right tabular-nums', bare, '10y');
+            inj.settle();
+            assert.strictEqual(late.textContent, '2h');
+            timed.remove();
+            inj.settle();
+            inj.win.__cliSyncModalCleanup();
+            assert.strictEqual(late.textContent, '10y', 'cleanup restores what the App had rendered');
         """,
     }
 
