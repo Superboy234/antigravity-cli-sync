@@ -33,6 +33,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 BINDING_NAME = "__cliSyncBridgeCall"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024  # 16 MiB safety cap
+MAX_WS_CONTROL_PAYLOAD_BYTES = 125  # RFC 6455 section 5.5
+MAX_WS_FRAGMENTS = 4096
+WS_BUF_SHRINK_THRESHOLD = 256 * 1024
+# Applies to every socket call. Reads just poll again; for sends it is the budget for one whole frame,
+# so it must stay well above the time a busy renderer needs to drain the injector source.
+WS_IO_TIMEOUT_SEC = 10.0
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 ALLOWED_PAGE_PREFIXES = (
@@ -286,66 +292,87 @@ class LoopbackWebSocketClient:
 
     def connect(self) -> None:
         sock = socket.create_connection((self.host, self.port), timeout=self.connect_timeout)
-        sock.settimeout(self.connect_timeout)
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        host_hdr = f"[{self.host}]:{self.port}" if ":" in self.host else f"{self.host}:{self.port}"
-        req = (
-            f"GET {self.path} HTTP/1.1\r\n"
-            f"Host: {host_hdr}\r\n"
-            f"Upgrade: websocket\r\n"
-            f"Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n\r\n"
-        ).encode("ascii")
-        sock.sendall(req)
+        try:
+            sock.settimeout(self.connect_timeout)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            host_hdr = f"[{self.host}]:{self.port}" if ":" in self.host else f"{self.host}:{self.port}"
+            req = (
+                f"GET {self.path} HTTP/1.1\r\n"
+                f"Host: {host_hdr}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(req)
 
-        raw = bytearray()
-        while b"\r\n\r\n" not in raw:
-            chunk = sock.recv(4096)
-            if not chunk:
+            raw = bytearray()
+            hs_deadline = time.monotonic() + max(2.0, self.connect_timeout * 2.0)
+            while b"\r\n\r\n" not in raw:
+                if time.monotonic() >= hs_deadline:
+                    raise TimeoutError("WebSocket handshake timed out")
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("WebSocket handshake closed before header completion")
+                raw.extend(chunk)
+                if len(raw) > 65536:
+                    raise ConnectionError("WebSocket handshake header too large")
+
+            sep = raw.index(b"\r\n\r\n")
+            header_text = raw[:sep].decode("iso-8859-1", errors="replace")
+            leftover = raw[sep + 4 :]
+
+            lines = header_text.split("\r\n")
+            if not lines or " 101 " not in lines[0]:
+                raise ConnectionError(f"WebSocket handshake failed: {lines[0] if lines else 'empty'}")
+
+            hdrs: Dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    hdrs[k.strip().lower()] = v.strip()
+
+            expected_accept = base64.b64encode(
+                hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            if hdrs.get("sec-websocket-accept") != expected_accept:
+                raise ConnectionError("Invalid Sec-WebSocket-Accept in WebSocket handshake")
+
+            sock.settimeout(WS_IO_TIMEOUT_SEC)
+        except Exception:
+            try:
                 sock.close()
-                raise ConnectionError("WebSocket handshake closed before header completion")
-            raw.extend(chunk)
-            if len(raw) > 65536:
-                sock.close()
-                raise ConnectionError("WebSocket handshake header too large")
-
-        sep = raw.index(b"\r\n\r\n")
-        header_text = raw[:sep].decode("iso-8859-1", errors="replace")
-        leftover = raw[sep + 4 :]
-
-        lines = header_text.split("\r\n")
-        if not lines or " 101 " not in lines[0]:
-            sock.close()
-            raise ConnectionError(f"WebSocket handshake failed: {lines[0] if lines else 'empty'}")
-
-        hdrs: Dict[str, str] = {}
-        for line in lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                hdrs[k.strip().lower()] = v.strip()
-
-        expected_accept = base64.b64encode(
-            hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
-        ).decode("ascii")
-        if hdrs.get("sec-websocket-accept") != expected_accept:
-            sock.close()
-            raise ConnectionError("Invalid Sec-WebSocket-Accept in WebSocket handshake")
-
-        sock.settimeout(None)
+            except OSError:
+                pass
+            raise
         self._sock = sock
         self._buf = bytearray(leftover)
+        self._buf_high_water = len(self._buf)
         self._closed = False
 
     def _read_exact(self, n: int) -> bytes:
-        assert self._sock is not None
+        if n == 0:
+            return b""
         while len(self._buf) < n:
-            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if self._closed:
+                raise EOFError("WebSocket closed")
+            sock = self._sock
+            if sock is None:
+                raise EOFError("WebSocket closed")
+            try:
+                chunk = sock.recv(min(65536, max(4096, n - len(self._buf))))
+            except socket.timeout:
+                continue
             if not chunk:
                 raise EOFError("WebSocket peer closed connection")
             self._buf.extend(chunk)
+            if len(self._buf) > self._buf_high_water:
+                self._buf_high_water = len(self._buf)
         out = bytes(self._buf[:n])
         del self._buf[:n]
+        if not self._buf and self._buf_high_water > WS_BUF_SHRINK_THRESHOLD:
+            self._buf = bytearray()
+            self._buf_high_water = 0
         return out
 
     def _send_frame(self, opcode: int, payload: bytes) -> None:
@@ -366,7 +393,16 @@ class LoopbackWebSocketClient:
                 header.extend(struct.pack("!Q", length))
             header.extend(mask)
             masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-            self._sock.sendall(bytes(header) + masked)
+            try:
+                self._sock.sendall(bytes(header) + masked)
+            except OSError:
+                # Part of the frame may be on the wire already: the stream is unusable from here on.
+                self._closed = True
+                try:
+                    self._sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                raise
 
     def send_text(self, text: str) -> None:
         self._send_frame(0x1, text.encode("utf-8"))
@@ -392,8 +428,15 @@ class LoopbackWebSocketClient:
             elif length == 127:
                 length = struct.unpack("!Q", self._read_exact(8))[0]
 
-            if length > MAX_WS_MESSAGE_BYTES:
+            if opcode >= 0x8:
+                if not fin or length > MAX_WS_CONTROL_PAYLOAD_BYTES:
+                    raise ValueError(f"Invalid WebSocket control frame (opcode={opcode}, len={length})")
+            elif length > MAX_WS_MESSAGE_BYTES:
                 raise ValueError(f"WebSocket frame too large: {length} bytes")
+            elif opcode == 0x0 and collecting_text and (total_bytes + length) > MAX_WS_MESSAGE_BYTES:
+                raise ValueError(
+                    f"Fragmented WebSocket message would exceed max size ({total_bytes + length} bytes)"
+                )
 
             mask_key = self._read_exact(4) if masked else b""
             payload = self._read_exact(length) if length else b""
@@ -424,6 +467,8 @@ class LoopbackWebSocketClient:
                 if fin:
                     return payload.decode("utf-8", errors="replace")
             elif opcode == 0x0 and collecting_text:  # CONTINUATION
+                if len(fragments) >= MAX_WS_FRAGMENTS:
+                    raise ValueError(f"WebSocket message exceeded max fragment count ({MAX_WS_FRAGMENTS})")
                 total_bytes += len(payload)
                 if total_bytes > MAX_WS_MESSAGE_BYTES:
                     raise ValueError("Fragmented WebSocket message exceeded max size")
