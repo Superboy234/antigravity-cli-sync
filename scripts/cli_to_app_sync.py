@@ -821,6 +821,55 @@ def parse_metadata_blob(blob: bytes) -> Tuple[Optional[str], List[str], Optional
     return project_id, list(dict.fromkeys(uris)), interaction_mode
 
 
+_WIN32_KERNEL32: Any = None
+
+
+def _get_win32_kernel32() -> Any:
+    """Return kernel32 with explicit prototypes for the lock APIs (configured once).
+
+    Without argtypes ctypes passes every Python int as a 32-bit C int, which silently truncates
+    pointer-sized HANDLE values on 64-bit Windows.
+    """
+    global _WIN32_KERNEL32
+    if _WIN32_KERNEL32 is not None:
+        return _WIN32_KERNEL32
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.LockFileEx.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    k32.LockFileEx.restype = wintypes.BOOL
+    k32.UnlockFileEx.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    k32.UnlockFileEx.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    _WIN32_KERNEL32 = k32
+    return k32
+
+
 def _is_lock_file_held(lock_path: Path) -> bool:
     """Non-blocking probe to check whether another process holds an OS lock on `.lock`."""
     if not lock_path.exists():
@@ -848,8 +897,7 @@ def _is_lock_file_held(lock_path: Path) -> bool:
                 ("hEvent", wintypes.HANDLE),
             ]
 
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateFileW.restype = wintypes.HANDLE
+        k32 = _get_win32_kernel32()
         handle = k32.CreateFileW(
             str(lock_path),
             GENERIC_READ | GENERIC_WRITE,
@@ -893,7 +941,11 @@ def _is_lock_file_held(lock_path: Path) -> bool:
 
 
 class SingleInstanceLock:
-    """Exclusive OS lock preventing duplicate `--watch` daemon instances."""
+    """Exclusive, crash-safe OS file lock (released by the kernel when the holder dies).
+
+    Guards the single `--watch` daemon; also usable as a context manager for short critical
+    sections (waits up to 5 s, then raises TimeoutError).
+    """
 
     def __init__(self, lock_path: Path) -> None:
         self.lock_path = lock_path
@@ -924,8 +976,7 @@ class SingleInstanceLock:
                     ("hEvent", wintypes.HANDLE),
                 ]
 
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.CreateFileW.restype = wintypes.HANDLE
+            k32 = _get_win32_kernel32()
             h = k32.CreateFileW(
                 str(self.lock_path),
                 GENERIC_READ | GENERIC_WRITE,
@@ -1016,6 +1067,14 @@ class SingleInstanceLock:
             except Exception:
                 pass
         self._handle = None
+
+    def __enter__(self) -> "SingleInstanceLock":
+        if not self.acquire(wait_seconds=5.0, poll_interval=0.05):
+            raise TimeoutError(f"Timed out acquiring lock: {self.lock_path}")
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.release()
 
 
 def is_conversation_locked(presence_dir: Path, conv_id: str) -> bool:
