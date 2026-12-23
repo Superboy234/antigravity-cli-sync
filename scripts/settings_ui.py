@@ -50,8 +50,10 @@ DEFAULT_STANDALONE_PORT = 8765
 MAX_REQUEST_BODY_BYTES = 256 * 1024  # 256 KiB
 # The child is killed after this; importing many conversations takes a while, more so on a busy machine
 CLI_FALLBACK_TIMEOUT_SEC = 180
-# Attempts for a file that another process holds for a moment; the pauses double each time.
-SHARING_RETRIES = 8  # up to 0.6 s for reads and renames, 1.3 s for writes
+# Attempts for a file that another process holds for a moment. The pauses double up to 0.1 s, about
+# 3.5 s in all: under full load a reader can stay suspended with the file open for a long time.
+SHARING_RETRIES = 40
+SHARING_PAUSE_MAX_SEC = 0.1
 MAX_CONFIG_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB
 MAX_STATUS_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB
 MAX_IMPORT_MAP_BYTES = 32 * 1024 * 1024  # 32 MiB
@@ -181,7 +183,7 @@ def _read_bytes_bounded(path: Path, *, max_bytes: int) -> bytes:
         except PermissionError:
             if attempt >= SHARING_RETRIES - 1:
                 raise
-            time.sleep(0.005 * (2**attempt))
+            time.sleep(min(SHARING_PAUSE_MAX_SEC, 0.005 * 2**attempt))
     raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -214,7 +216,7 @@ def atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
             except PermissionError as exc:
                 last_err = exc
                 if attempt < SHARING_RETRIES - 1:
-                    time.sleep(0.01 * (2**attempt))
+                    time.sleep(min(SHARING_PAUSE_MAX_SEC, 0.01 * 2**attempt))
         if last_err is not None:
             raise last_err
     except Exception:
@@ -1647,7 +1649,7 @@ class SettingsStore:
             except PermissionError:
                 if attempt >= SHARING_RETRIES - 1:
                     raise
-                time.sleep(0.005 * (2**attempt))
+                time.sleep(min(SHARING_PAUSE_MAX_SEC, 0.005 * 2**attempt))
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _retract_if_same_request(self, req_path: Path, request_id: str) -> bool:
