@@ -378,6 +378,7 @@
     sidebarObserver: null,
     applyingTimestamps: false,
   };
+  const MAX_PENDING_BRIDGE_REQS = 64;
 
   const t = (key) => (I18N[state.lang] && I18N[state.lang][key]) || I18N.en[key] || key;
 
@@ -432,9 +433,17 @@
 
   function bridgeCall(method, payload = {}, timeoutMs = 20000) {
     return new Promise((resolve) => {
+      if (state.disposed) {
+        resolve({ ok: false, status: 499, data: { ok: false, error: 'Disposed' } });
+        return;
+      }
       const fn = window[BINDING_NAME];
       if (typeof fn !== 'function') {
         resolve({ ok: false, status: 503, data: { ok: false, error: t('errBridge') } });
+        return;
+      }
+      if (state.pendingReqs.size >= MAX_PENDING_BRIDGE_REQS) {
+        resolve({ ok: false, status: 429, data: { ok: false, error: 'Too many pending bridge requests' } });
         return;
       }
       const id = `r${++state.reqSeq}_${Date.now()}`;

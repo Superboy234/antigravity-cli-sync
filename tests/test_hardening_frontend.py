@@ -53,7 +53,7 @@ const UI_DIR = process.argv[2];
 const INPUT = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 const RESULTS_PATH = process.argv[4];
 const FIXTURE = INPUT.fixture;
-const SCENARIO_TIMEOUT_MS = 60000;
+const SCENARIO_TIMEOUT_MS = 20000;
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
 
@@ -495,7 +495,7 @@ const PANE_ID = 'cli-sync-settings-pane';
 // Native Settings modal integration (ui/settings_modal_injector.js) running in a
 // host page that has no settings dialog open. `calls` records every CDP binding
 // invocation; nothing is answered unless the scenario replies.
-function loadInjector({ binding = true } = {}) {
+function loadInjector({ binding = true, bindingThrows = false } = {}) {
   const timers = makeTimers();
   const observers = [];
   const doc = makeDocument({ autoCreate: false });
@@ -520,15 +520,14 @@ function loadInjector({ binding = true } = {}) {
   });
   if (binding) {
     win.__cliSyncBridgeCall = (raw) => {
+      if (bindingThrows) throw new Error('binding is gone');
       calls.push(JSON.parse(raw));
     };
   }
   win.window = win;
-  vm.runInContext(
-    exposeInternals(readUi('settings_modal_injector.js'), INJECTOR_INTERNALS, '__injTest'),
-    vm.createContext(win),
-    { filename: 'settings_modal_injector.js' }
-  );
+  const context = vm.createContext(win);
+  const source = exposeInternals(readUi('settings_modal_injector.js'), INJECTOR_INTERNALS, '__injTest');
+  vm.runInContext(source, context, { filename: 'settings_modal_injector.js' });
   const env = {
     win,
     doc,
@@ -567,6 +566,11 @@ function loadInjector({ binding = true } = {}) {
       env.reply(env.pending('get_imported')[0], clone(FIXTURE.imported));
       await flush();
       calls.length = 0;
+    },
+    // Evaluate the script again in the same page, as the sidecar does after an upgrade.
+    reinject() {
+      vm.runInContext(source, context, { filename: 'settings_modal_injector.js' });
+      return win.__injTest;
     },
     pane: () => doc.byId.get(PANE_ID) || null,
     buttons: (label) => findAll(doc.byId.get(PANE_ID), (n) => n.tagName === 'BUTTON' && n.textContent === label),
@@ -1833,6 +1837,69 @@ class ModalInjectorSerializationTests(NodeScenarioTestCase):
             assert.strictEqual(inj.calls.length, callsBefore, 'no bridge call may follow the cleanup');
             assert.strictEqual(inj.timers.count(), 0, 'no timer may be created by replies that arrive after the cleanup');
             assert.strictEqual(st.busyAction, false);
+        """,
+    }
+
+
+class ModalInjectorBridgeTests(NodeScenarioTestCase):
+    """ui/settings_modal_injector.js: the CDP binding RPC stays bounded and stops at disposal."""
+
+    SCENARIOS = {
+        "pending_bridge_requests_are_bounded": r"""
+            const inj = h.loadInjector();
+            const st = inj.api.state;
+            assert.strictEqual(st.pendingReqs.size, 1, 'the boot timestamp request is waiting');
+            const replies = [];
+            for (let i = 0; i < 80; i += 1) inj.api.bridgeCall('get_state', {}).then((r) => replies.push(r));
+            await h.flush();
+            assert.strictEqual(st.pendingReqs.size, 64, 'at most 64 requests may wait for a reply');
+            assert.strictEqual(inj.by('get_state').length, 63, 'requests over the cap never reach the binding');
+            assert.strictEqual(replies.length, 17, 'requests over the cap are answered at once');
+            assert.ok(replies.every((r) => r.ok === false && r.status === 429), JSON.stringify(replies[0]));
+            assert.strictEqual(
+              inj.timers.count((t) => t.kind === 'timeout' && t.delay === 20000),
+              63,
+              'a refused request arms no timeout'
+            );
+
+            // A reply frees a slot, and so does a timeout.
+            inj.reply(inj.pending('get_state')[0], inj.state());
+            await h.flush();
+            assert.strictEqual(st.pendingReqs.size, 63);
+            inj.api.bridgeCall('get_state', {});
+            assert.strictEqual(st.pendingReqs.size, 64);
+            inj.timers.fire(inj.timers.ids((t) => t.kind === 'timeout' && t.delay === 20000)[0]);
+            await h.flush();
+            assert.strictEqual(st.pendingReqs.size, 63);
+            assert.strictEqual(replies.filter((r) => r.status === 504).length, 1, 'a timeout answers its request');
+        """,
+        "bridge_calls_after_disposal_never_reach_the_binding": r"""
+            const inj = h.loadInjector();
+            const st = inj.api.state;
+            inj.win.__cliSyncModalCleanup();
+            await h.flush();
+            const before = inj.calls.length;
+            let reply = null;
+            inj.api.bridgeCall('get_state', {}).then((r) => { reply = r; });
+            await h.flush();
+            assert.ok(reply, 'a call on a disposed instance must be answered at once');
+            assert.deepStrictEqual({ ok: reply.ok, status: reply.status }, { ok: false, status: 499 });
+            assert.strictEqual(inj.calls.length, before, 'a disposed instance must not talk to the bridge');
+            assert.strictEqual(st.pendingReqs.size, 0);
+            assert.strictEqual(inj.timers.count(), 0, 'and must not arm a timeout');
+        """,
+        "missing_or_failing_binding_is_reported_without_leaking": r"""
+            const none = h.loadInjector({ binding: false });
+            let reply = await none.api.bridgeCall('get_state', {});
+            assert.deepStrictEqual({ ok: reply.ok, status: reply.status }, { ok: false, status: 503 });
+            assert.strictEqual(none.api.state.pendingReqs.size, 0);
+
+            const broken = h.loadInjector({ bindingThrows: true });
+            reply = await broken.api.bridgeCall('get_state', {});
+            assert.deepStrictEqual({ ok: reply.ok, status: reply.status }, { ok: false, status: 500 });
+            assert.ok(String(reply.data.error).includes('binding is gone'), JSON.stringify(reply.data));
+            assert.strictEqual(broken.api.state.pendingReqs.size, 0, 'a failed call frees its slot');
+            assert.strictEqual(broken.timers.count((t) => t.kind === 'timeout'), 0, 'and its timeout');
         """,
     }
 
