@@ -44,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 LOOPBACK_HOST = "127.0.0.1"
 DEFAULT_STANDALONE_PORT = 8765
 MAX_REQUEST_BODY_BYTES = 256 * 1024  # 256 KiB

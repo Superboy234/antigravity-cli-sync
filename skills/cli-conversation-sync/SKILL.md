@@ -49,7 +49,7 @@ python "$env:USERPROFILE\.gemini\config\plugins\cli-conversation-sync\scripts\se
 
 - Hot-reloaded config: `~/.gemini/antigravity/cli_sync_config.json`
 - Live sidecar status: `~/.gemini/antigravity/cli_sync_status.json`
-- UI batch action queue: `~/.gemini/antigravity/cli_sync_action_request.json`
+- UI batch action requests: `~/.gemini/antigravity/cli_sync_action_request.json`, then `cli_sync_action_queue/`
 - Import state map: `~/.gemini/antigravity/cli_import_map.json`
 - Single-instance daemon lock: `~/.gemini/antigravity/cli_sync_watch.lock`
 - Sync sidecar logs: `~/.gemini/antigravity/sidecar_data/cli-conversation-sync/sync/logs/sidecar.log`
@@ -66,6 +66,9 @@ python $sync --dry-run
 # Create default config or inspect merged effective config
 python $sync --init-config
 python $sync --show-config
+
+# Read-only health report (run this first when something does not sync)
+python $sync --self-check
 
 # Run one-shot sync immediately with hot reload
 python $sync --apply --hot-reload

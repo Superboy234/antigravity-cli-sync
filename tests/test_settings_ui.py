@@ -627,8 +627,8 @@ class ByteOrderMarkTests(unittest.TestCase):
 class V12FeaturesTests(unittest.TestCase):
     def test_version_sync_and_v12_config_validation(self) -> None:
         plugin_json = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin_json["version"], "1.2.0")
-        self.assertEqual(settings_ui.APP_VERSION, "1.2.0")
+        self.assertEqual(plugin_json["version"], "1.3.0")
+        self.assertEqual(settings_ui.APP_VERSION, "1.3.0")
 
         cfg = settings_ui.default_config()
         self.assertTrue(cfg["restore_display_timestamps"])

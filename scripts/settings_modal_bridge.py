@@ -539,7 +539,7 @@ def handle_bridge_rpc(
     method: str,
     payload: Any,
     *,
-    app_version: str = "1.2.0",
+    app_version: str = "1.3.0",
 ) -> Tuple[int, Dict[str, Any]]:
     """Execute one SettingsStore operation requested via CDP Runtime.bindingCalled."""
     if method == "ping":
@@ -603,7 +603,7 @@ class CDPTargetSession:
         store: Any,
         injector_source: str,
         *,
-        app_version: str = "1.2.0",
+        app_version: str = "1.3.0",
         verify_host: bool = True,
         on_disconnect: Optional[Callable[[str], None]] = None,
     ) -> None:
@@ -899,7 +899,7 @@ class SettingsModalBridge:
         store: Any,
         ui_dir: Path,
         *,
-        app_version: str = "1.2.0",
+        app_version: str = "1.3.0",
         explicit_cdp_url: Optional[str] = None,
         explicit_cdp_port: Optional[int] = None,
         poll_interval: float = 4.0,
