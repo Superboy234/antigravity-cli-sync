@@ -47,6 +47,12 @@ APP_VERSION = "1.2.0"
 LOOPBACK_HOST = "127.0.0.1"
 DEFAULT_STANDALONE_PORT = 8765
 MAX_REQUEST_BODY_BYTES = 256 * 1024  # 256 KiB
+MAX_CONFIG_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB
+MAX_STATUS_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB
+MAX_IMPORT_MAP_BYTES = 32 * 1024 * 1024  # 32 MiB
+MAX_PBTXT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
+MAX_PROJECT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
+MAX_STATIC_ASSET_BYTES = 4 * 1024 * 1024  # 4 MiB
 
 VALID_PROJECT_ROUTING = ("match", "standalone", "dedicated", "keep")
 VALID_INTERACTION_MODES = (1, 2)
@@ -145,6 +151,33 @@ def resolve_paths(
 
     gemini_dir = (Path.home() / ".gemini").resolve()
     return gemini_dir, gemini_dir / "antigravity"
+
+
+def _read_bytes_bounded(path: Path, *, max_bytes: int) -> bytes:
+    """Read raw file bytes with an explicit upper bound to prevent OOM.
+
+    Retries transient Windows NTFS PermissionError (ERROR_ACCESS_DENIED /
+    ERROR_SHARING_VIOLATION) caused by concurrent atomic os.replace() swaps.
+    """
+    for attempt in range(6):
+        try:
+            with open(path, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                if st.st_size > max_bytes:
+                    raise ValueError(f"{path.name} exceeds {max_bytes} bytes safety limit ({st.st_size} bytes)")
+                raw = fh.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise ValueError(f"{path.name} exceeds {max_bytes} bytes safety limit")
+            return raw
+        except PermissionError:
+            if attempt >= 5:
+                raise
+            time.sleep(0.005 * (2**attempt))
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _read_text_bounded(path: Path, *, max_bytes: int, errors: str = "strict") -> str:
+    return _read_bytes_bounded(path, max_bytes=max_bytes).decode("utf-8", errors=errors)
 
 
 def atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
@@ -421,7 +454,7 @@ def load_config_safe(config_path: Path) -> Tuple[Dict[str, Any], bool, Optional[
     if not config_path.exists():
         return default_config(), False, None
     try:
-        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        raw = json.loads(_read_text_bounded(config_path, max_bytes=MAX_CONFIG_FILE_BYTES))
     except Exception as exc:
         return default_config(), True, f"Failed to parse config JSON: {exc}"
     if not isinstance(raw, dict):
@@ -497,8 +530,8 @@ def parse_annotation_pbtxt(path: Path) -> Dict[str, Any]:
     if not path.exists():
         return meta
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        text = _read_text_bounded(path, max_bytes=MAX_PBTXT_FILE_BYTES, errors="replace")
+    except (OSError, ValueError):
         return meta
 
     for m in PBTXT_TOKEN_RE.finditer(text):
@@ -637,7 +670,7 @@ def load_projects_list(gemini_dir: Path) -> List[Dict[str, Any]]:
         return out
     for p in sorted(projects_dir.glob("*.json")):
         try:
-            obj = json.loads(p.read_text(encoding="utf-8"))
+            obj = json.loads(_read_text_bounded(p, max_bytes=MAX_PROJECT_FILE_BYTES))
         except Exception:
             continue
         if not isinstance(obj, dict):
@@ -870,7 +903,7 @@ class SettingsStore:
         status_exists = self.status_path.exists()
         if status_exists:
             try:
-                loaded = json.loads(self.status_path.read_text(encoding="utf-8"))
+                loaded = json.loads(_read_text_bounded(self.status_path, max_bytes=MAX_STATUS_FILE_BYTES))
                 if isinstance(loaded, dict):
                     status = loaded
             except Exception as exc:
@@ -893,7 +926,7 @@ class SettingsStore:
         if not self.import_map_path.exists():
             return {}
         try:
-            raw = json.loads(self.import_map_path.read_text(encoding="utf-8"))
+            raw = json.loads(_read_text_bounded(self.import_map_path, max_bytes=MAX_IMPORT_MAP_BYTES))
             if isinstance(raw, dict):
                 return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
         except Exception:
@@ -1307,7 +1340,7 @@ class SettingsStore:
         if not self.status_path.exists():
             return None
         try:
-            data = json.loads(self.status_path.read_text(encoding="utf-8"))
+            data = json.loads(_read_text_bounded(self.status_path, max_bytes=MAX_STATUS_FILE_BYTES))
         except Exception:
             return None
         if not isinstance(data, dict):
@@ -1534,7 +1567,11 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
         if not index_path.exists():
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "UI index.html not found"})
             return
-        html = index_path.read_text(encoding="utf-8")
+        try:
+            html = _read_text_bounded(index_path, max_bytes=MAX_STATIC_ASSET_BYTES)
+        except (OSError, ValueError):
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Failed to read index.html"})
+            return
         meta_token = self.server.auth_token if self.server.embed_csrf_meta else ""
         html = html.replace("__SIDECAR_CSRF_TOKEN__", meta_token)
         self._send_bytes(
@@ -1554,7 +1591,7 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
             and self.server.sdk_preload_path.exists()
         ):
             try:
-                body = self.server.sdk_preload_path.read_bytes()
+                body = _read_bytes_bounded(self.server.sdk_preload_path, max_bytes=MAX_STATIC_ASSET_BYTES)
                 self._send_bytes(
                     HTTPStatus.OK,
                     body,
@@ -1562,7 +1599,7 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
                     cache_control="no-store",
                 )
                 return
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
         fallback = self.server.ui_dir / "preload_fallback.js"
@@ -1573,9 +1610,14 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
                 content_type="application/javascript; charset=utf-8",
             )
             return
+        try:
+            fb_bytes = _read_bytes_bounded(fallback, max_bytes=MAX_STATIC_ASSET_BYTES)
+        except (OSError, ValueError):
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Failed to read preload asset"})
+            return
         self._send_bytes(
             HTTPStatus.OK,
-            fallback.read_bytes(),
+            fb_bytes,
             content_type="application/javascript; charset=utf-8",
             cache_control="no-store",
         )
@@ -1585,9 +1627,14 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
         if not file_path.exists():
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Asset not found"})
             return
+        try:
+            asset_bytes = _read_bytes_bounded(file_path, max_bytes=MAX_STATIC_ASSET_BYTES)
+        except (OSError, ValueError):
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Failed to read static asset"})
+            return
         self._send_bytes(
             HTTPStatus.OK,
-            file_path.read_bytes(),
+            asset_bytes,
             content_type=content_type,
             cache_control="no-store",
         )
