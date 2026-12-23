@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import functools
 import hashlib
+import json
 import re
 import socket
 import struct
@@ -262,6 +263,392 @@ class WebSocketClientBoundsTests(unittest.TestCase):
         # Continuing on this stream would make the peer misread every following frame.
         with self.assertRaises(ConnectionError):
             client.send_text("next")
+
+
+def _read_client_text(conn: socket.socket) -> Optional[Dict[str, Any]]:
+    """Read one masked client frame; returns the decoded CDP message (None for control frames)."""
+
+    def _exact(n: int) -> bytes:
+        out = bytearray()
+        while len(out) < n:
+            data = conn.recv(n - len(out))
+            if not data:
+                raise OSError("client closed")
+            out.extend(data)
+        return bytes(out)
+
+    b0, b1 = _exact(2)
+    n = b1 & 0x7F
+    if n == 126:
+        n = struct.unpack("!H", _exact(2))[0]
+    elif n == 127:
+        n = struct.unpack("!Q", _exact(8))[0]
+    mask = _exact(4)
+    payload = bytes(b ^ mask[i & 3] for i, b in enumerate(_exact(n)))
+    if b0 & 0x0F == 0x8:
+        raise OSError("client sent close")
+    return json.loads(payload.decode("utf-8")) if b0 & 0x0F == 0x1 else None
+
+
+def _wait_until(predicate: Callable[[], bool], timeout: float = 20.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+class _FakePage:
+    """Fake CDP endpoint (`/json/list` + one page WebSocket) with a browser-side view of the tab URL."""
+
+    def __init__(self, url: str = "http://127.0.0.1:{port}/c/1", *, frame_tree: bool = True) -> None:
+        self.calls: List[Dict[str, Any]] = []
+        self.replies: List[str] = []
+        self.frame_tree = frame_tree
+        self.list_hits = 0
+        self._conns: List[socket.socket] = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(16)
+        self._srv.settimeout(0.2)
+        self.port = int(self._srv.getsockname()[1])
+        self.url = url.replace("{port}", str(self.port))
+        self.ws_url = f"ws://127.0.0.1:{self.port}/devtools/page/T1"
+        self._thread = threading.Thread(target=self._accept, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._srv.close()
+        with self._lock:
+            for conn in self._conns:
+                conn.close()
+        self._thread.join(timeout=5)
+
+    def methods(self) -> List[str]:
+        return [str(c.get("method")) for c in list(self.calls)]
+
+    def event(self, method: str, params: Dict[str, Any]) -> None:
+        data = _frame(0x1, json.dumps({"method": method, "params": params}).encode("utf-8"))
+        with self._lock:
+            for conn in self._conns:
+                try:
+                    conn.sendall(data)
+                except OSError:
+                    pass
+
+    def call_binding(self, method: str, payload: Any = None, req_id: str = "r1") -> None:
+        body = json.dumps({"id": req_id, "method": method, "payload": payload})
+        self.event("Runtime.bindingCalled", {"name": bridge_mod.BINDING_NAME, "payload": body})
+
+    def reply(self, req_id: str) -> Optional[Dict[str, Any]]:
+        for expr in list(self.replies):
+            data = json.loads(expr[expr.index("Reply(") + len("Reply(") : -1])
+            if data.get("id") == req_id:
+                return data
+        return None
+
+    def _accept(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            conn.settimeout(60.0)
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn: socket.socket) -> None:
+        with conn:
+            try:
+                raw = bytearray()
+                while b"\r\n\r\n" not in raw:
+                    data = conn.recv(1)
+                    if not data:
+                        return
+                    raw.extend(data)
+                m = re.search(rb"Sec-WebSocket-Key: (\S+)", bytes(raw))
+                if m is None:
+                    self.list_hits += 1
+                    target = {
+                        "id": "T1",
+                        "type": "page",
+                        "title": "x",
+                        "url": self.url,
+                        "webSocketDebuggerUrl": self.ws_url,
+                    }
+                    body = json.dumps([target]).encode("utf-8")
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+                    )
+                    return
+                accept = base64.b64encode(hashlib.sha1(m.group(1) + bridge_mod.WS_GUID.encode()).digest())
+                conn.sendall(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+                )
+                with self._lock:
+                    self._conns.append(conn)
+                while not self._stop.is_set():
+                    msg = _read_client_text(conn)
+                    if msg is None:
+                        continue
+                    self.calls.append(msg)
+                    result = self.answer(msg)
+                    if result is not None:
+                        reply = json.dumps({"id": msg["id"], "result": result}).encode("utf-8")
+                        with self._lock:
+                            conn.sendall(_frame(0x1, reply))
+            except OSError:
+                pass
+            finally:
+                with self._lock:
+                    if conn in self._conns:
+                        self._conns.remove(conn)
+
+    def answer(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        method, params = msg.get("method"), msg.get("params") or {}
+        if method == "Runtime.evaluate":
+            expr = str(params.get("expression") or "")
+            if expr.startswith("window.__cliSyncBridgeReply &&"):
+                self.replies.append(expr)
+            return {"result": {"type": "boolean", "value": True}}
+        if method == "Page.addScriptToEvaluateOnNewDocument":
+            return {"identifier": "script-1"}
+        if method == "Page.getFrameTree" and self.frame_tree:
+            return {"frameTree": {"frame": {"id": "MAIN", "url": self.url}}}
+        return {}
+
+
+class _BridgeCase(unittest.TestCase):
+    def _page(self, *args: Any, **kwargs: Any) -> _FakePage:
+        page = _FakePage(*args, **kwargs)
+        self.addCleanup(page.stop)
+        return page
+
+    def _session(self, page: _FakePage, store: Any = None, **kwargs: Any) -> Any:
+        session = bridge_mod.CDPTargetSession("T1", page.ws_url, store, "/* injector */", **kwargs)
+        self.addCleanup(session.close, cleanup_dom=False)
+        return session
+
+    def _bridge(self, page_port: int, store: Any = None, ui_dir: Path = UI_DIR) -> Any:
+        bridge = bridge_mod.SettingsModalBridge(
+            store, ui_dir, explicit_cdp_port=page_port, poll_interval=0.2, include_fallback_ports=False
+        )
+        self.addCleanup(bridge.stop)
+        return bridge
+
+
+class _RecordingStore:
+    """Store double: records what reached it and can block inside dispatch_action."""
+
+    def __init__(self) -> None:
+        self.dispatched: List[Any] = []
+        self.gate = threading.Event()
+        self.gate.set()
+        self.active = 0
+        self.peak = 0
+        self._lock = threading.Lock()
+
+    def dispatch_action(self, raw: Any) -> Any:
+        with self._lock:
+            self.dispatched.append(raw)
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        self.gate.wait(timeout=60.0)
+        with self._lock:
+            self.active -= 1
+        return 200, {"ok": True, "text": "line\u2028para\u2029end"}
+
+
+class BridgeSessionBoundsTests(_BridgeCase):
+    def test_unanswered_calls_are_bounded_and_forgotten(self) -> None:
+        page = self._page()
+        session = self._session(page)
+        self.assertTrue(session.start())
+        page.answer = lambda _msg: None  # type: ignore[method-assign]
+        self.assertIsNone(session.call("Runtime.evaluate", {}, timeout=0.1))
+        self.assertEqual(len(session._pending), 0)
+
+        # Entries whose waiter is long gone are dropped, and their waiters are woken up.
+        stale = threading.Event()
+        session._pending[9001] = (stale, [None], time.monotonic() - 1.0)
+        session.call("Runtime.evaluate", {}, timeout=0.1)
+        self.assertTrue(stale.is_set())
+        self.assertEqual(len(session._pending), 0)
+
+        # At the cap a new call is refused at once instead of growing the table.
+        for i in range(bridge_mod.MAX_PENDING_CDP_CALLS):
+            session._pending[10_000 + i] = (threading.Event(), [None], time.monotonic() + 600.0)
+        started = time.monotonic()
+        self.assertIsNone(session.call("Test.overflow", {}, timeout=30.0))
+        self.assertLess(time.monotonic() - started, 10.0)
+        self.assertNotIn("Test.overflow", page.methods())
+
+    def test_call_registered_after_disconnect_returns_at_once(self) -> None:
+        page = self._page()
+        session = self._session(page)
+        self.assertTrue(session.start())
+        real_lock = session._msg_lock
+
+        class _DieBeforeLock:
+            """The reader notices the disconnect between call()'s liveness check and its registration."""
+
+            def __enter__(self) -> Any:
+                session._alive = False
+                return real_lock.__enter__()
+
+            def __exit__(self, *exc: Any) -> Any:
+                return real_lock.__exit__(*exc)
+
+        page.answer = lambda _msg: None  # type: ignore[method-assign]
+        session._msg_lock = _DieBeforeLock()
+        started = time.monotonic()
+        self.assertIsNone(session.call("Runtime.evaluate", {}, timeout=20.0))
+        self.assertLess(time.monotonic() - started, 10.0)
+        self.assertEqual(len(session._pending), 0)
+
+    def test_binding_flood_runs_a_bounded_number_of_handlers(self) -> None:
+        page, store = self._page(), _RecordingStore()
+        session = self._session(page, store)
+        self.assertTrue(session.start())
+        cap = getattr(bridge_mod, "MAX_CONCURRENT_BINDING_CALLS", 16)
+        store.gate.clear()
+        try:
+            for i in range(cap * 3):
+                page.call_binding("dispatch_action", {"n": i}, req_id=f"f{i}")
+            self.assertTrue(_wait_until(lambda: store.active >= cap))
+            time.sleep(0.5)
+            self.assertEqual(store.peak, cap)
+        finally:
+            store.gate.set()
+        # Finished handlers give their slot back.
+        self.assertTrue(_wait_until(lambda: len(page.replies) >= cap))
+
+        def _served() -> bool:
+            page.call_binding("ping", req_id="again")
+            time.sleep(0.05)
+            return page.reply("again") is not None
+
+        self.assertTrue(_wait_until(_served))
+
+    def test_oversized_binding_payload_is_refused(self) -> None:
+        page, store = self._page(), _RecordingStore()
+        session = self._session(page, store)
+        self.assertTrue(session.start())
+        cap = getattr(bridge_mod, "MAX_BINDING_PAYLOAD_BYTES", 512 * 1024)
+        page.call_binding("dispatch_action", "x" * (cap + 1), req_id="big")
+        self.assertTrue(_wait_until(lambda: bool(page.replies)))
+        self.assertEqual(store.dispatched, [])
+        self.assertIn("limit", page.replies[0])
+
+    def test_reply_escapes_js_line_separators(self) -> None:
+        page, store = self._page(), _RecordingStore()
+        session = self._session(page, store)
+        self.assertTrue(session.start())
+        page.call_binding("dispatch_action", {}, req_id="sep")
+        self.assertTrue(_wait_until(lambda: page.reply("sep") is not None))
+        self.assertNotIn("\u2028", page.replies[0])
+        self.assertNotIn("\u2029", page.replies[0])
+        self.assertEqual(page.reply("sep")["data"]["text"], "line\u2028para\u2029end")  # type: ignore[index]
+
+    def test_concurrent_close_cleans_up_once_and_ends_the_reader(self) -> None:
+        page = self._page()
+        session = self._session(page)
+        self.assertTrue(session.start())
+        gate = threading.Barrier(6)
+
+        def _close() -> None:
+            gate.wait(timeout=30)
+            session.close()
+
+        threads = [threading.Thread(target=_close) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertEqual(page.methods().count("Page.removeScriptToEvaluateOnNewDocument"), 1)
+        self.assertTrue(_wait_until(lambda: not session._reader_thread.is_alive()))
+
+    def test_target_list_is_bounded(self) -> None:
+        page = self._page()
+        self.assertEqual(len(bridge_mod.fetch_cdp_targets("127.0.0.1", page.port, timeout=20.0)), 1)
+        with mock.patch.object(bridge_mod, "MAX_CDP_TARGETS_BYTES", 40, create=True):
+            self.assertEqual(bridge_mod.fetch_cdp_targets("127.0.0.1", page.port, timeout=20.0), [])
+        with mock.patch.object(bridge_mod, "MAX_CDP_TARGETS_COUNT", 0, create=True):
+            self.assertEqual(bridge_mod.fetch_cdp_targets("127.0.0.1", page.port, timeout=20.0), [])
+
+
+class BridgeLifecycleTests(_BridgeCase):
+    def test_oversized_injector_is_never_injected(self) -> None:
+        page = self._page()
+        with tempfile.TemporaryDirectory(prefix="agy_bridge_ui_") as td:
+            (Path(td) / "settings_modal_injector.js").write_text("/* pad */" * 200, encoding="utf-8")
+            with mock.patch.object(bridge_mod, "MAX_INJECTOR_SOURCE_BYTES", 1000, create=True):
+                self.assertEqual(self._bridge(page.port, ui_dir=Path(td)).scan_once(), 0)
+        self.assertEqual(page.calls, [])
+
+    def test_skip_table_is_pruned(self) -> None:
+        bridge = self._bridge(1)
+        now = time.monotonic()
+        cap = bridge_mod.MAX_SKIPPED_TARGETS
+        bridge._skipped_until = {f"old{i}": now - 1 for i in range(50)}
+        bridge._skipped_until.update({f"new{i}": now + 1 + i for i in range(cap + 20)})
+        with bridge._lock:
+            bridge._prune_skipped_locked(now)
+        self.assertEqual(len(bridge._skipped_until), cap)
+        self.assertNotIn("old0", bridge._skipped_until)
+        self.assertNotIn("new0", bridge._skipped_until)
+
+    def test_concurrent_start_runs_one_scanner(self) -> None:
+        bridge = self._bridge(1)
+        started: List[Any] = []
+        gate = threading.Barrier(8)
+
+        class _SlowThread(threading.Thread):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                started.append(self)
+                time.sleep(0.05)  # widen the check-then-create window
+                super().__init__(*args, **kwargs)
+
+        def _start() -> None:
+            gate.wait(timeout=30)
+            bridge.start()
+
+        callers = [threading.Thread(target=_start) for _ in range(8)]
+        with mock.patch.object(bridge_mod.threading, "Thread", _SlowThread):
+            for t in callers:
+                t.start()
+            for t in callers:
+                t.join(timeout=30)
+        self.assertEqual(len(started), 1)
+        bridge.stop()
+        self.assertIsNone(bridge._thread)
+        self.assertFalse(started[0].is_alive())
+
+    def test_session_attached_while_stopping_is_closed_again(self) -> None:
+        page = self._page()
+        bridge = self._bridge(page.port)
+        real_start = bridge_mod.CDPTargetSession.start
+        sessions: List[Any] = []
+
+        def _start_then_stop(session: Any) -> bool:
+            ok = real_start(session)
+            sessions.append(session)
+            bridge.stop()  # stop() takes its session snapshot before this one is registered
+            return ok
+
+        with mock.patch.object(bridge_mod.CDPTargetSession, "start", _start_then_stop):
+            self.assertEqual(bridge.scan_once(), 0)
+        self.assertEqual(len(sessions), 1)
+        self.assertFalse(sessions[0].is_alive, "a session survived stop()")
+        self.assertEqual(bridge.scan_once(), 0, "a stopped bridge must not attach again")
+        self.assertEqual(len(sessions), 1)
 
 
 if __name__ == "__main__":

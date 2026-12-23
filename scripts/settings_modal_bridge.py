@@ -39,6 +39,13 @@ WS_BUF_SHRINK_THRESHOLD = 256 * 1024
 # Applies to every socket call. Reads just poll again; for sends it is the budget for one whole frame,
 # so it must stay well above the time a busy renderer needs to drain the injector source.
 WS_IO_TIMEOUT_SEC = 10.0
+MAX_CDP_TARGETS_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap for /json/list
+MAX_CDP_TARGETS_COUNT = 256
+MAX_PENDING_CDP_CALLS = 256
+MAX_CONCURRENT_BINDING_CALLS = 16
+MAX_BINDING_PAYLOAD_BYTES = 512 * 1024  # 512 KiB
+MAX_INJECTOR_SOURCE_BYTES = 4 * 1024 * 1024  # 4 MiB
+MAX_SKIPPED_TARGETS = 512
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 ALLOWED_PAGE_PREFIXES = (
@@ -247,8 +254,13 @@ def fetch_cdp_targets(host: str, port: int, *, timeout: float = 0.6) -> List[Dic
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return []
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return [t for t in data if isinstance(t, dict)] if isinstance(data, list) else []
+            raw = resp.read(MAX_CDP_TARGETS_BYTES + 1)
+            if len(raw) > MAX_CDP_TARGETS_BYTES:
+                return []
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+            if not isinstance(data, list):
+                return []
+            return [t for t in data[:MAX_CDP_TARGETS_COUNT] if isinstance(t, dict)]
     except Exception:
         return []
 
@@ -581,7 +593,9 @@ class CDPTargetSession:
         self._ws = LoopbackWebSocketClient(ws_url)
         self._msg_id = 0
         self._msg_lock = threading.Lock()
-        self._pending: Dict[int, Tuple[threading.Event, List[Optional[Dict[str, Any]]]]] = {}
+        self._close_lock = threading.Lock()
+        self._pending: Dict[int, Tuple[threading.Event, List[Optional[Dict[str, Any]]], float]] = {}
+        self._binding_sem = threading.BoundedSemaphore(MAX_CONCURRENT_BINDING_CALLS)
         self._eval_script_id: Optional[str] = None
         self._alive = False
         self._reader_thread: Optional[threading.Thread] = None
@@ -639,17 +653,31 @@ class CDPTargetSession:
             self.close(cleanup_dom=False)
             return False
 
+    def _prune_expired_pending_locked(self, now: Optional[float] = None) -> None:
+        cur = time.monotonic() if now is None else now
+        expired = [rid for rid, (_ev, _slot, deadline) in self._pending.items() if cur >= deadline]
+        for rid in expired:
+            entry = self._pending.pop(rid, None)
+            if entry is not None:
+                entry[0].set()
+
     def call(
         self, method: str, params: Optional[Dict[str, Any]] = None, *, timeout: float = 3.0
     ) -> Optional[Dict[str, Any]]:
         if not self._alive:
             return None
+        safe_timeout = max(0.05, float(timeout))
         ev = threading.Event()
         slot: List[Optional[Dict[str, Any]]] = [None]
+        now = time.monotonic()
         with self._msg_lock:
+            self._prune_expired_pending_locked(now)
+            # Checked again under the lock: once the reader has flushed the table nobody would wake us.
+            if not self._alive or len(self._pending) >= MAX_PENDING_CDP_CALLS:
+                return None
             self._msg_id += 1
             req_id = self._msg_id
-            self._pending[req_id] = (ev, slot)
+            self._pending[req_id] = (ev, slot, now + safe_timeout + 5.0)
         try:
             self._ws.send_text(json.dumps({"id": req_id, "method": method, "params": params or {}}))
         except Exception:
@@ -657,7 +685,7 @@ class CDPTargetSession:
                 self._pending.pop(req_id, None)
             return None
 
-        ev.wait(timeout=timeout)
+        ev.wait(timeout=safe_timeout)
         with self._msg_lock:
             self._pending.pop(req_id, None)
         return slot[0]
@@ -677,9 +705,11 @@ class CDPTargetSession:
 
                 if "id" in msg and isinstance(msg["id"], int):
                     with self._msg_lock:
-                        waiter = self._pending.get(msg["id"])
+                        waiter = self._pending.pop(msg["id"], None)
+                        if len(self._pending) > 32:
+                            self._prune_expired_pending_locked()
                     if waiter is not None:
-                        ev, slot = waiter
+                        ev, slot, _deadline = waiter
                         slot[0] = msg
                         ev.set()
                     continue
@@ -690,17 +720,21 @@ class CDPTargetSession:
                     and msg["params"].get("name") == BINDING_NAME
                 ):
                     raw_payload = str(msg["params"].get("payload") or "")
-                    threading.Thread(
-                        target=self._handle_binding_call,
-                        args=(raw_payload,),
-                        daemon=True,
-                    ).start()
+                    if self._binding_sem.acquire(blocking=False):
+                        try:
+                            threading.Thread(
+                                target=self._handle_binding_call_guarded,
+                                args=(raw_payload,),
+                                daemon=True,
+                            ).start()
+                        except Exception:
+                            self._binding_sem.release()
         except Exception:
             pass
         finally:
             self._alive = False
             with self._msg_lock:
-                for ev, _slot in self._pending.values():
+                for ev, _slot, _deadline in self._pending.values():
                     ev.set()
                 self._pending.clear()
             self._ws.close()
@@ -710,9 +744,17 @@ class CDPTargetSession:
                 except Exception:
                     pass
 
+    def _handle_binding_call_guarded(self, raw_payload: str) -> None:
+        try:
+            self._handle_binding_call(raw_payload)
+        finally:
+            self._binding_sem.release()
+
     def _handle_binding_call(self, raw_payload: str) -> None:
         req_id = ""
         try:
+            if len(raw_payload.encode("utf-8", errors="ignore")) > MAX_BINDING_PAYLOAD_BYTES:
+                raise ValueError(f"Binding payload exceeds {MAX_BINDING_PAYLOAD_BYTES} bytes limit")
             parsed = json.loads(raw_payload) if raw_payload else {}
             if not isinstance(parsed, dict):
                 raise ValueError("Binding payload must be a JSON object")
@@ -738,35 +780,46 @@ class CDPTargetSession:
 
         if not self._alive:
             return
-        reply_js = json.dumps(reply, ensure_ascii=False)
+        reply_js = (
+            json.dumps(reply, ensure_ascii=False)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
         expr = f"window.__cliSyncBridgeReply && window.__cliSyncBridgeReply({reply_js})"
         self.call("Runtime.evaluate", {"expression": expr, "returnByValue": False}, timeout=3.0)
 
     def close(self, *, cleanup_dom: bool = True) -> None:
-        was_alive = self._alive
-        if was_alive and cleanup_dom:
-            try:
-                if self._eval_script_id:
+        with self._close_lock:
+            was_alive = self._alive
+            eval_script_id = self._eval_script_id
+            if cleanup_dom:
+                self._eval_script_id = None
+            if not was_alive:
+                self._ws.close()
+                return
+            if cleanup_dom:
+                try:
+                    if eval_script_id:
+                        self.call(
+                            "Page.removeScriptToEvaluateOnNewDocument",
+                            {"identifier": eval_script_id},
+                            timeout=1.0,
+                        )
                     self.call(
-                        "Page.removeScriptToEvaluateOnNewDocument",
-                        {"identifier": self._eval_script_id},
+                        "Runtime.evaluate",
+                        {
+                            "expression": "window.__cliSyncModalCleanup && window.__cliSyncModalCleanup()",
+                            "returnByValue": False,
+                        },
                         timeout=1.0,
                     )
-                    self._eval_script_id = None
-                self.call(
-                    "Runtime.evaluate",
-                    {
-                        "expression": "window.__cliSyncModalCleanup && window.__cliSyncModalCleanup()",
-                        "returnByValue": False,
-                    },
-                    timeout=1.0,
-                )
-            except Exception:
-                pass
-        self._alive = False
-        self._ws.close()
-        if self._reader_thread is not None and self._reader_thread is not threading.current_thread():
-            self._reader_thread.join(timeout=1.5)
+                except Exception:
+                    pass
+            self._alive = False
+            self._ws.close()
+            reader = self._reader_thread
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=2.0)
 
 
 class SettingsModalBridge:
@@ -803,6 +856,9 @@ class SettingsModalBridge:
 
     def load_injector_source(self) -> str:
         path = self.ui_dir / "settings_modal_injector.js"
+        st = path.stat()
+        if st.st_size > MAX_INJECTOR_SOURCE_BYTES:
+            raise ValueError(f"Injector source exceeds {MAX_INJECTOR_SOURCE_BYTES} bytes limit")
         raw = path.read_text(encoding="utf-8")
         return raw.replace("__CLI_SYNC_BRIDGE_VERSION__", self.app_version)
 
@@ -815,11 +871,23 @@ class SettingsModalBridge:
         with self._lock:
             self._sessions.pop(target_id, None)
 
+    def _prune_skipped_locked(self, now: float) -> None:
+        expired = [tid for tid, until in self._skipped_until.items() if until <= now]
+        for tid in expired:
+            self._skipped_until.pop(tid, None)
+        if len(self._skipped_until) > MAX_SKIPPED_TARGETS:
+            overflow = len(self._skipped_until) - MAX_SKIPPED_TARGETS
+            oldest = sorted(self._skipped_until.items(), key=lambda kv: kv[1])[:overflow]
+            for tid, _ in oldest:
+                self._skipped_until.pop(tid, None)
+
     def scan_once(self) -> int:
         """Scan loopback CDP endpoints once and attach to any eligible host pages."""
+        if self._stop_event.is_set():
+            return 0
         try:
             injector_src = self.load_injector_source()
-        except OSError:
+        except (OSError, ValueError):
             return 0
 
         try:
@@ -834,6 +902,8 @@ class SettingsModalBridge:
 
         attached_now = 0
         now = time.monotonic()
+        with self._lock:
+            self._prune_skipped_locked(now)
         for host, port in endpoints:
             if self._stop_event.is_set():
                 break
@@ -867,14 +937,28 @@ class SettingsModalBridge:
                     on_disconnect=self._on_session_disconnect,
                 )
                 ok = session.start()
+                close_after = False
                 with self._lock:
                     if ok:
-                        self._sessions[tid] = session
-                        self._skipped_until.pop(tid, None)
-                        attached_now += 1
+                        if self._stop_event.is_set():
+                            close_after = True
+                        else:
+                            prev = self._sessions.get(tid)
+                            if prev is not None and prev.is_alive:
+                                close_after = True
+                            else:
+                                self._sessions[tid] = session
+                                self._skipped_until.pop(tid, None)
+                                attached_now += 1
                     else:
                         # Non-host page (e.g. unrelated browser tab): cool down for 30s
                         self._skipped_until[tid] = time.monotonic() + 30.0
+                        self._prune_skipped_locked(time.monotonic())
+                if close_after:
+                    try:
+                        session.close(cleanup_dom=True)
+                    except Exception:
+                        pass
         return attached_now
 
     def _run_loop(self) -> None:
@@ -886,26 +970,28 @@ class SettingsModalBridge:
             self._stop_event.wait(timeout=self.poll_interval)
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(
-            target=self._run_loop,
-            name="cli-sync-settings-modal-bridge",
-            daemon=True,
-        )
-        self._thread.start()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="cli-sync-settings-modal-bridge",
+                daemon=True,
+            )
+            self._thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
+            thread = self._thread
+            self._thread = None
         for s in sessions:
             try:
                 s.close(cleanup_dom=True)
             except Exception:
                 pass
-        if self._thread is not None:
-            self._thread.join(timeout=2.5)
-            self._thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.5)
