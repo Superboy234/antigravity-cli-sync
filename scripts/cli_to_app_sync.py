@@ -2008,18 +2008,93 @@ def clone_or_update_conversation(
     return app_uuid, traj_id, effective_title, app_mtime_ns, max_ts_sec
 
 
-def load_import_map(map_path: Path) -> Dict[str, dict]:
-    if not map_path.exists():
-        return {}
+class ImportMapError(RuntimeError):
+    """The import map exists but cannot be used; callers must stop before changing anything."""
+
+
+def _import_map_backup_path(map_path: Path) -> Path:
+    return map_path.with_name(map_path.name + ".bak")
+
+
+def _parse_import_map(path: Path) -> Dict[str, Any]:
+    data = json.loads(_read_text_bounded(path, max_bytes=MAX_IMPORT_MAP_BYTES))
+    if not isinstance(data, dict):
+        raise ValueError("root is not a JSON object")
+    return data
+
+
+def load_import_map(map_path: Path, *, repair: bool = False) -> Dict[str, dict]:
+    """Load the CLI -> App mapping, never mistaking an unusable file for an empty one.
+
+    Only a missing file means "nothing imported yet". A file that cannot be read right now
+    raises ImportMapError (retry later). A damaged file is replaced by the last good backup;
+    without one ImportMapError is raised, because continuing would clone everything again and
+    orphan every existing clone. With `repair=True` (writers only) a recovered map is written
+    back and the damaged file is kept next to it as `<name>.damaged-<time>`.
+    """
     try:
-        data = json.loads(_read_text_bounded(map_path, max_bytes=MAX_IMPORT_MAP_BYTES))
-        return data if isinstance(data, dict) else {}
-    except Exception:
+        return _parse_import_map(map_path)
+    except FileNotFoundError:
         return {}
+    except OSError as exc:
+        raise ImportMapError(f"Cannot read {map_path.name} ({exc}); nothing was changed.") from exc
+    except (ValueError, RecursionError) as exc:
+        damage = exc
+
+    backup = _import_map_backup_path(map_path)
+    try:
+        data = _parse_import_map(backup)
+    except (OSError, ValueError, RecursionError):
+        raise ImportMapError(
+            f"{map_path.name} is damaged ({damage}) and there is no usable backup; nothing was changed. "
+            f"Restore the file, or delete it to start over (existing App copies will then be imported again)."
+        ) from damage
+    if repair:
+        aside = map_path.with_name(f"{map_path.name}.damaged-{time.strftime('%Y%m%d-%H%M%S')}")
+        try:
+            # Copy, not rename: a crash in between must not leave "no map" behind.
+            shutil.copy2(map_path, aside)
+            _atomic_write_json(map_path, data)
+        except OSError as exc:
+            raise ImportMapError(f"Cannot restore {map_path.name} from its backup ({exc}).") from exc
+        print(
+            f"[WARN] {map_path.name} was damaged ({damage}); restored {len(data)} entries from "
+            f"{backup.name}, damaged file kept as {aside.name}.",
+            flush=True,
+        )
+    return data
 
 
 def save_import_map(map_path: Path, import_map: Dict[str, dict]) -> None:
-    _atomic_write_json(map_path, import_map)
+    """Atomically save the map, then refresh its rolling backup (best effort)."""
+    text = json.dumps(import_map, indent=2, ensure_ascii=False) + "\n"
+    _atomic_write_text(map_path, text)
+    try:
+        # The map itself is already on disk, so the copy does not need its own fsync.
+        _atomic_write_text(_import_map_backup_path(map_path), text, durable=False)
+    except OSError:
+        pass
+
+
+_SAFE_APP_UUID_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z_-]{0,127}\Z")
+
+
+def _record_app_uuid(rec: Any) -> str:
+    """Return the record's App conversation id, or "" when the record is unusable.
+
+    The id becomes part of file paths that get replaced and deleted, so anything that is not a
+    plain id (path separators, dots, drive letters) is rejected.
+    """
+    raw = rec.get("app_uuid") if isinstance(rec, dict) else None
+    return raw if isinstance(raw, str) and _SAFE_APP_UUID_RE.match(raw) else ""
+
+
+def _record_int(rec: Dict[str, Any], key: str) -> int:
+    """Read an integer field of a map record; hand-edited garbage counts as 0."""
+    try:
+        return int(rec.get(key) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 def resolve_source_last_modified_sec(src_db: Path, fallback_mtime_ns: int = 0) -> int:
@@ -2042,7 +2117,7 @@ def _detect_protected_reason(app_dir: Path, app_uuid: str, rec: Dict[str, Any]) 
     if is_conversation_locked(app_dir / "presence", app_uuid):
         return "locked"
     app_db = app_dir / "conversations" / f"{app_uuid}.db"
-    prev_steps = int(rec.get("steps") or 0)
+    prev_steps = _record_int(rec, "steps")
     app_steps = count_steps_readonly(app_db)
     if app_steps is not None and app_steps > prev_steps:
         return "diverged"
@@ -2109,9 +2184,7 @@ def evaluate_prune_candidates(
     for old_uuid, rec in import_map.items():
         if wanted_ids is not None and old_uuid not in wanted_ids:
             continue
-        if not isinstance(rec, dict):
-            continue
-        app_uuid = str(rec.get("app_uuid") or "").strip()
+        app_uuid = _record_app_uuid(rec)
         if not app_uuid:
             continue
         app_db = app_dir / "conversations" / f"{app_uuid}.db"
@@ -2119,7 +2192,7 @@ def evaluate_prune_candidates(
             continue
 
         src_db = cli_dir / "conversations" / f"{old_uuid}.db"
-        steps = int(rec.get("steps") or 0)
+        steps = _record_int(rec, "steps")
         mode = rec.get("interaction_mode")
         uris: List[str] = []
         orig_proj = rec.get("orig_project_id")
@@ -2135,11 +2208,11 @@ def evaluate_prune_candidates(
             except Exception:
                 pass
 
-        src_ts = int(rec.get("source_last_modified_sec") or 0)
+        src_ts = _record_int(rec, "source_last_modified_sec")
         if src_ts <= 0:
-            src_ts = resolve_source_last_modified_sec(src_db, int(rec.get("source_mtime_ns") or 0))
+            src_ts = resolve_source_last_modified_sec(src_db, _record_int(rec, "source_mtime_ns"))
             if src_ts <= 0 and not rec.get("sort_to_bottom"):
-                src_ts = resolve_source_last_modified_sec(app_db, int(rec.get("app_mtime_ns") or 0))
+                src_ts = resolve_source_last_modified_sec(app_db, _record_int(rec, "app_mtime_ns"))
 
         reason: Optional[str] = "remove_all" if remove_all else None
         if not remove_all:
@@ -2215,6 +2288,24 @@ def run_batch_action(
     params: Optional[Dict[str, Any]] = None,
     hot_reload: Optional[bool] = None,
 ) -> Dict[str, Any]:
+    """Run a batch action; an unusable import map becomes an error result with nothing changed."""
+    try:
+        return _run_batch_action(
+            action=action, gemini_dir=gemini_dir, cfg=cfg, params=params, hot_reload=hot_reload
+        )
+    except ImportMapError as exc:
+        print(f"[ERROR] Action '{action}' not run: {exc}", flush=True)
+        return {"status": "error", "message": str(exc), "stats": {}}
+
+
+def _run_batch_action(
+    *,
+    action: str,
+    gemini_dir: Path,
+    cfg: Dict[str, Any],
+    params: Optional[Dict[str, Any]] = None,
+    hot_reload: Optional[bool] = None,
+) -> Dict[str, Any]:
     """Execute a one-click batch management action over previously imported conversations.
 
     Supported actions:
@@ -2238,7 +2329,9 @@ def run_batch_action(
     ls_available = use_hot_reload and has_inherited_ls_env()
 
     raw_ids = params.get("ids")
-    wanted_ids: Optional[Set[str]] = set(raw_ids) if isinstance(raw_ids, list) and raw_ids else None
+    wanted_ids: Optional[Set[str]] = (
+        {str(x) for x in raw_ids if x} if isinstance(raw_ids, list) and raw_ids else None
+    )
     include_protected = bool(params.get("include_protected", False))
 
     if action == "preview_prune":
@@ -2295,13 +2388,11 @@ def run_batch_action(
             print(f"[ACTION] {msg}", flush=True)
             return {"status": "ok", "message": msg, "stats": p_stats, "prune_ids": plan["prune_ids"]}
 
-        import_map = load_import_map(map_path)
+        import_map = load_import_map(map_path, repair=True)
         for old_uuid in plan["prune_ids"]:
             rec = import_map.get(old_uuid)
-            if not isinstance(rec, dict):
-                continue
-            app_uuid = str(rec.get("app_uuid") or "").strip()
-            if not app_uuid:
+            app_uuid = _record_app_uuid(rec)
+            if not app_uuid or not isinstance(rec, dict):
                 continue
             ok, hot_del = _remove_app_clone(app_dir, app_uuid, ls_available=ls_available)
             if ok:
@@ -2342,7 +2433,7 @@ def run_batch_action(
         "errors": 0,
     }
 
-    import_map = load_import_map(map_path)
+    import_map = load_import_map(map_path, repair=True)
     if not import_map:
         return {
             "status": "ok",
@@ -2383,9 +2474,7 @@ def run_batch_action(
     for old_uuid, rec in list(import_map.items()):
         if wanted_ids is not None and old_uuid not in wanted_ids:
             continue
-        if not isinstance(rec, dict):
-            continue
-        app_uuid = rec.get("app_uuid") or ""
+        app_uuid = _record_app_uuid(rec)
         if not app_uuid:
             continue
         app_db = app_dir / "conversations" / f"{app_uuid}.db"
@@ -2733,6 +2822,7 @@ def run_sync_pass(
         "skipped_active": 0,
         "skipped_min_steps": 0,
         "skipped_filtered": 0,
+        "skipped_invalid_record": 0,
         "errors": 0,
     }
 
@@ -2744,7 +2834,8 @@ def run_sync_pass(
     if not cli_convs.exists():
         return stats
 
-    import_map = load_import_map(map_path)
+    # Raises ImportMapError before anything is cloned, deleted or saved.
+    import_map = load_import_map(map_path, repair=do_apply)
     map_dirty = False
 
     # Retry any pending hot-reloads from previous ticks (e.g. App LS still warming up)
@@ -2793,9 +2884,7 @@ def run_sync_pass(
     alive_imported_count = sum(
         1
         for rec in import_map.values()
-        if isinstance(rec, dict)
-        and rec.get("app_uuid")
-        and (app_dir / "conversations" / f"{rec['app_uuid']}.db").exists()
+        if _record_app_uuid(rec) and (app_dir / "conversations" / f"{_record_app_uuid(rec)}.db").exists()
     )
 
     processed = 0
@@ -2806,6 +2895,13 @@ def run_sync_pass(
 
         existing = import_map.get(old_uuid)
         is_update = False
+
+        if old_uuid in import_map and not _record_app_uuid(existing):
+            # Importing would overwrite the entry and lose whatever it was meant to say.
+            stats["skipped_invalid_record"] += 1
+            if not quiet_noop:
+                print(f"[WARN] Import map entry for {old_uuid[:8]}.. is malformed; conversation skipped.", flush=True)
+            continue
 
         if existing:
             app_uuid = existing.get("app_uuid", "")
@@ -2858,7 +2954,7 @@ def run_sync_pass(
             continue
 
         if is_update and existing:
-            prev_steps = int(existing.get("steps") or 0)
+            prev_steps = _record_int(existing, "steps")
             if steps <= prev_steps:
                 if do_apply and (
                     existing.get("source_mtime_ns") != src_mtime_ns
@@ -3602,6 +3698,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "last_sync_at": None,
             "last_sync_stats": None,
             "last_action": None,
+            "sync_error": None,
         }
         reporter.write(status_state, force=True)
 
@@ -3615,6 +3712,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         pending_hr: Dict[str, Any] = {}
         first_pass = True
+
+        def _note_sync_error(message: Optional[str]) -> None:
+            """Publish a pass-level failure; repeated identical errors are logged only once."""
+            if message == status_state["sync_error"]:
+                return
+            status_state["sync_error"] = message
+            print(f"[ERROR] Sync stopped: {message}" if message else "[OK] Sync recovered.", flush=True)
+            reporter.write(status_state, force=True)
+
+        def _try_sync_pass(**kwargs: Any) -> Tuple[Optional[Dict[str, int]], Optional[str]]:
+            """Run one pass without letting a failure kill the daemon; returns `(stats, error)`."""
+            try:
+                result = run_sync_pass(**kwargs)
+            except ImportMapError as exc:
+                err: Optional[str] = str(exc)
+            except Exception as exc:
+                err = f"Unexpected {type(exc).__name__}: {exc}"
+            else:
+                _note_sync_error(None)
+                return result, None
+            _note_sync_error(err)
+            return None, err
 
         def _process_queued_action(cur_cfg: Dict[str, Any]) -> bool:
             """Process pending action request if present. Returns True if sync_now requested."""
@@ -3645,7 +3764,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     if isinstance(raw_req_ids, list) and raw_req_ids
                     else wanted
                 )
-                sync_stats = run_sync_pass(
+                sync_stats, sync_err = _try_sync_pass(
                     gemini_dir=args.gemini_dir,
                     do_apply=True,
                     wanted_ids=req_wanted,
@@ -3655,6 +3774,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     config=cur_cfg,
                     ignore_disabled=bool(act_params.get("force", True)),
                 )
+                if sync_stats is None:
+                    status_state["last_action"] = {
+                        "request_id": req_id,
+                        "action": act,
+                        "status": "error",
+                        "message": sync_err or "Sync failed",
+                        "stats": {},
+                        "completed_at": _now_utc_iso(),
+                    }
+                    reporter.write(status_state, force=True)
+                    return True
                 status_state["last_sync_at"] = _now_utc_iso()
                 status_state["last_sync_stats"] = sync_stats
                 status_state["last_action"] = {
@@ -3671,12 +3801,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 reporter.write(status_state, force=True)
                 return True
 
-            res = run_batch_action(
-                action=act,
-                gemini_dir=args.gemini_dir,
-                cfg=cur_cfg,
-                params=act_params,
-            )
+            try:
+                res = run_batch_action(
+                    action=act,
+                    gemini_dir=args.gemini_dir,
+                    cfg=cur_cfg,
+                    params=act_params,
+                )
+            except Exception as exc:  # a bad request must not take the daemon down
+                res = {"status": "error", "message": f"Unexpected {type(exc).__name__}: {exc}", "stats": {}}
+                print(f"[ERROR] Action '{act}' failed: {res['message']}", flush=True)
             status_state["last_action"] = {
                 "request_id": req_id,
                 "action": act,
@@ -3699,9 +3833,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     reporter.write(status_state)
 
                 handled_sync_now = _process_queued_action(eff_cfg)
+                pass_ok = True
 
                 if not handled_sync_now:
-                    pass_stats = run_sync_pass(
+                    pass_stats, _pass_err = _try_sync_pass(
                         gemini_dir=args.gemini_dir,
                         do_apply=True,
                         wanted_ids=wanted,
@@ -3710,7 +3845,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         pending_hot_reload=pending_hr,
                         config=eff_cfg,
                     )
-                    if (
+                    pass_ok = pass_stats is not None
+                    if pass_stats is not None and (
                         first_pass
                         or pass_stats["created"]
                         or pass_stats["updated"]
@@ -3721,7 +3857,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         status_state["last_sync_stats"] = pass_stats
                         reporter.write(status_state)
 
-                first_pass = False
+                if pass_ok:
+                    first_pass = False
 
                 # Responsive 0.5s slices: wake immediately on config edits or UI batch action requests
                 deadline = time.monotonic() + max(0.5, float(eff_cfg["interval"]))
@@ -3743,14 +3880,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "or restart Antigravity App so newly cloned conversations appear in the sidebar and search."
         )
 
-    run_sync_pass(
-        gemini_dir=args.gemini_dir,
-        do_apply=do_apply,
-        wanted_ids=wanted,
-        limit=args.limit,
-        config=eff_cfg,
-        ignore_disabled=bool(args.force),
-    )
+    try:
+        run_sync_pass(
+            gemini_dir=args.gemini_dir,
+            do_apply=do_apply,
+            wanted_ids=wanted,
+            limit=args.limit,
+            config=eff_cfg,
+            ignore_disabled=bool(args.force),
+        )
+    except ImportMapError as exc:
+        print(f"[ERROR] {exc}", flush=True)
+        return 1
     return 0
 
 
