@@ -379,7 +379,7 @@ const APP_INTERNALS = [
 
 // Settings page (ui/app.js). With boot=true the two boot requests are answered
 // from the fixture and the fetch log is cleared, so a scenario starts idle.
-async function loadApp({ boot = true } = {}) {
+async function loadApp({ boot = true, abortController = true } = {}) {
   const timers = makeTimers();
   const observers = [];
   const doc = makeDocument({ autoCreate: true });
@@ -393,7 +393,6 @@ async function loadApp({ boot = true } = {}) {
     fetch: fetchStub,
     Headers,
     URLSearchParams,
-    AbortController,
     MutationObserver: makeMutationObserverClass(observers),
     getComputedStyle: () => ({ color: 'rgb(0, 0, 0)' }),
     setTimeout: timers.setTimeout,
@@ -407,6 +406,7 @@ async function loadApp({ boot = true } = {}) {
       return Boolean(win.confirmAnswer);
     },
   });
+  if (abortController) win.AbortController = AbortController;
   win.window = win;
   doc.getElementById('hist-state').value = 'all';
   doc.getElementById('hist-project').value = 'all';
@@ -800,6 +800,198 @@ class PreloadThemeMessageTests(NodeScenarioTestCase):
             }
             assert.strictEqual(page.props.size, 0);
             assert.strictEqual(typeof page.win.sidecar.fetch, 'function', 'fallback bridge stays installed');
+        """,
+    }
+
+
+class SettingsPageStaleResponseTests(NodeScenarioTestCase):
+    """ui/app.js: a response that arrives late or out of order must never win."""
+
+    SCENARIOS = {
+        "status_polls_do_not_stack_on_a_pending_request": r"""
+            const app = await h.loadApp();
+            app.firePoll();
+            await h.flush();
+            assert.strictEqual(app.pending('GET', '/api/state').length, 1);
+            app.firePoll();
+            app.firePoll();
+            await h.flush();
+            assert.strictEqual(app.fetch.by('GET', '/api/state').length, 1, 'a poll must not stack on a pending request');
+
+            app.pending('GET', '/api/state')[0].respond(app.state());
+            await h.flush();
+            app.firePoll();
+            await h.flush();
+            assert.strictEqual(app.fetch.by('GET', '/api/state').length, 2, 'polling resumes once the request settled');
+            app.pending('GET', '/api/state')[0].respond(app.state());
+            await h.flush();
+
+            // A poll is skipped while an explicit refresh is in flight...
+            app.api.loadState({ preserveDraft: true });
+            app.firePoll();
+            await h.flush();
+            assert.strictEqual(app.pending('GET', '/api/state').length, 1, 'a poll must not stack on a refresh');
+            // ...and a rejected request does not leave the guard stuck.
+            app.pending('GET', '/api/state')[0].fail(new Error('offline'));
+            await h.flush();
+            app.firePoll();
+            await h.flush();
+            assert.strictEqual(app.pending('GET', '/api/state').length, 1, 'polling resumes after a network error');
+        """,
+        "older_state_response_cannot_overwrite_a_newer_one": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            const older = app.api.loadState({ preserveDraft: false });
+            const newer = app.api.loadState({ preserveDraft: false });
+            await h.flush();
+            const [reqOlder, reqNewer] = app.pending('GET', '/api/state');
+            reqNewer.respond(app.state({ config: app.config({ interval: 9 }) }));
+            await h.flush();
+            reqOlder.respond(app.state({ config: app.config({ interval: 1 }) }));
+            await Promise.all([older, newer]);
+            assert.strictEqual(st.serverConfig.interval, 9, 'the older response must not overwrite the newer one');
+            assert.strictEqual(st.draft.interval, 9);
+        """,
+        "state_snapshot_requested_before_a_save_cannot_revert_it": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            st.draft.interval = 7; // the user edits the form
+            app.firePoll(); // a status poll leaves just before the save
+            await h.flush();
+            const poll = app.pending('GET', '/api/state')[0];
+
+            const saved = app.api.saveConfig();
+            await h.flush();
+            const put = app.pending('PUT', '/api/config')[0];
+            assert.strictEqual(JSON.parse(put.body).interval, 7);
+            put.respond({ ok: true, config: app.config({ interval: 7 }) });
+            assert.strictEqual(await saved, true);
+
+            poll.respond(app.state()); // snapshot from before the save (interval 3)
+            await h.flush();
+            assert.strictEqual(st.serverConfig.interval, 7, 'a pre-save snapshot must not roll the saved config back');
+            assert.strictEqual(st.draft.interval, 7, 'a pre-save snapshot must not roll the form back');
+
+            app.firePoll();
+            await h.flush();
+            assert.strictEqual(
+              app.pending('GET', '/api/state').length,
+              1,
+              'the status poll must keep running after a response was discarded'
+            );
+            app.pending('GET', '/api/state')[0].respond(app.state({ config: app.config({ interval: 7 }) }));
+            await h.flush();
+            assert.strictEqual(st.serverConfig.interval, 7);
+        """,
+        "state_snapshot_requested_before_a_reset_cannot_revert_it": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            app.firePoll();
+            await h.flush();
+            const poll = app.pending('GET', '/api/state')[0];
+
+            const done = app.api.resetConfig();
+            await h.flush();
+            assert.strictEqual(app.confirms.length, 1, 'reset asks for confirmation');
+            app.pending('POST', '/api/config/reset')[0].respond({ ok: true, config: app.config({ interval: 11 }) });
+            await done;
+
+            poll.respond(app.state()); // snapshot from before the reset (interval 3)
+            await h.flush();
+            assert.strictEqual(st.serverConfig.interval, 11, 'a pre-reset snapshot must not roll the config back');
+            assert.strictEqual(st.draft.interval, 11);
+
+            app.firePoll();
+            await h.flush();
+            assert.strictEqual(app.pending('GET', '/api/state').length, 1, 'the status poll must keep running');
+        """,
+        "failed_background_poll_is_silent_but_a_refresh_reports": r"""
+            const app = await h.loadApp();
+            app.firePoll();
+            await h.flush();
+            app.pending('GET', '/api/state')[0].respond({ error: 'boom' }, { ok: false, status: 500 });
+            await h.flush();
+            assert.strictEqual(app.toast(), '', 'a failed background poll must not raise a toast');
+
+            app.firePoll();
+            await h.flush();
+            app.pending('GET', '/api/state')[0].fail(new Error('offline'));
+            await h.flush();
+            assert.strictEqual(app.toast(), '', 'an unreachable server must not raise a toast every 5 s');
+
+            const refresh = app.api.loadState({ preserveDraft: true });
+            await h.flush();
+            app.pending('GET', '/api/state')[0].respond({ error: 'boom' }, { ok: false, status: 500 });
+            await refresh;
+            assert.ok(app.toast().includes('boom'), 'an explicit refresh still reports the failure');
+        """,
+        "superseded_history_request_is_aborted_and_ignored": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            const row = (id) => ({ cli_uuid: id, app_uuid: `app-${id}`, title: id, state: 'visible', steps: 1 });
+            app.el('hist-search').value = 'a';
+            app.api.loadImported();
+            app.el('hist-search').value = 'ab';
+            app.api.loadImported();
+            await h.flush();
+            const [first, second] = app.fetch.by('GET', '/api/imported');
+            assert.ok(first.url.includes('q=a&') && second.url.includes('q=ab&'), `${first.url} / ${second.url}`);
+            assert.strictEqual(first.aborted, true, 'the superseded request must be aborted');
+            assert.strictEqual(second.aborted, false);
+            second.respond({ total: 5, filtered: 1, items: [row('new')] });
+            await h.flush();
+            assert.deepStrictEqual(st.importedItems.map((i) => i.cli_uuid), ['new']);
+            assert.strictEqual(st.importedAbort, null, 'no controller is kept once the request settled');
+            assert.strictEqual(app.toast(), '', 'an aborted request is not an error');
+        """,
+        "history_response_order_is_enforced_without_abort_support": r"""
+            const app = await h.loadApp({ abortController: false });
+            const st = app.api.appState;
+            const row = (id) => ({ cli_uuid: id, app_uuid: `app-${id}`, title: id, state: 'visible', steps: 1 });
+            app.api.loadImported();
+            app.api.loadImported();
+            await h.flush();
+            const [first, second] = app.fetch.by('GET', '/api/imported');
+            assert.strictEqual(first.signal, undefined, 'no signal without AbortController');
+            second.respond({ total: 1, filtered: 1, items: [row('new')] });
+            await h.flush();
+            first.respond({ total: 1, filtered: 1, items: [row('old')] });
+            await h.flush();
+            assert.deepStrictEqual(
+              st.importedItems.map((i) => i.cli_uuid),
+              ['new'],
+              'a late response to an older request must be dropped'
+            );
+        """,
+        "selection_is_pruned_to_rows_that_still_exist": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            const row = (id) => ({ cli_uuid: id, app_uuid: `app-${id}`, title: id, state: 'visible', steps: 1 });
+            const load = async (payload) => {
+              const done = app.api.loadImported();
+              await h.flush();
+              app.pending('GET', '/api/imported')[0].respond(payload);
+              await done;
+            };
+            const selected = () => [...st.selectedIds].sort();
+            st.selectedIds.add('a');
+            st.selectedIds.add('gone');
+
+            // A filtered or truncated listing is no evidence that a selected row vanished.
+            app.el('hist-search').value = 'x';
+            await load({ total: 2, filtered: 1, items: [row('a')] });
+            assert.deepStrictEqual(selected(), ['a', 'gone']);
+            app.el('hist-search').value = '';
+            app.el('hist-state').value = 'archived';
+            await load({ total: 2, filtered: 1, items: [row('a')] });
+            assert.deepStrictEqual(selected(), ['a', 'gone']);
+            app.el('hist-state').value = 'all';
+            await load({ total: 300, filtered: 300, items: [row('a'), row('b')] });
+            assert.deepStrictEqual(selected(), ['a', 'gone']);
+
+            // The complete unfiltered listing is.
+            await load({ total: 2, filtered: 2, items: [row('a'), row('b')] });
+            assert.deepStrictEqual(selected(), ['a'], 'ids that no longer exist must leave the selection');
         """,
     }
 

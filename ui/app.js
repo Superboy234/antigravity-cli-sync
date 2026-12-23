@@ -389,6 +389,10 @@
     selectedIds: new Set(),
     busyAction: false,
     pendingRequestId: null,
+    stateReqSeq: 0,
+    stateLoadsInFlight: 0,
+    importedReqSeq: 0,
+    importedAbort: null,
     toastTimer: null,
     pollTimer: null,
   };
@@ -901,11 +905,21 @@
   }
 
   // ---------- Data Loading ----------
-  async function loadState({ preserveDraft = true } = {}) {
+  // A response is applied only when it is still the latest request and no save/reset
+  // completed after it was sent (both advance `stateReqSeq`); anything older would roll
+  // the form back. Background polls (`fromPoll`) never stack on a pending request and
+  // never raise error toasts.
+  async function loadState({ preserveDraft = true, fromPoll = false } = {}) {
+    if (fromPoll && appState.stateLoadsInFlight > 0) return;
+    const reqSeq = ++appState.stateReqSeq;
+    appState.stateLoadsInFlight += 1;
     try {
       const { ok, data } = await apiFetch('/api/state', { method: 'GET' });
+      if (reqSeq !== appState.stateReqSeq) return;
       if (!ok || !data) {
-        showToast(t('errLoadFailed') + (data && data.error ? data.error : 'HTTP error'), true);
+        if (!fromPoll) {
+          showToast(t('errLoadFailed') + (data && data.error ? data.error : 'HTTP error'), true);
+        }
         return;
       }
       const hadDirty = preserveDraft && isDirty();
@@ -959,11 +973,27 @@
       if (!hadDirty) renderForm();
       else updateSaveBar();
     } catch (err) {
-      showToast(t('errLoadFailed') + err.message, true);
+      if (reqSeq === appState.stateReqSeq && !fromPoll) {
+        showToast(t('errLoadFailed') + err.message, true);
+      }
+    } finally {
+      appState.stateLoadsInFlight -= 1;
     }
   }
 
   async function loadImported() {
+    const reqSeq = ++appState.importedReqSeq;
+    if (appState.importedAbort) {
+      try {
+        appState.importedAbort.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      appState.importedAbort = null;
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    appState.importedAbort = controller;
+
     const params = new URLSearchParams();
     const q = $('hist-search').value.trim();
     const state = $('hist-state').value;
@@ -974,18 +1004,31 @@
     params.set('limit', '250');
 
     try {
-      const { ok, data } = await apiFetch(`/api/imported?${params.toString()}`, { method: 'GET' });
-      if (!ok || !data) return;
+      const fetchOpts = controller ? { method: 'GET', signal: controller.signal } : { method: 'GET' };
+      const { ok, data } = await apiFetch(`/api/imported?${params.toString()}`, fetchOpts);
+      if (reqSeq !== appState.importedReqSeq || !ok || !data) return;
       appState.importedItems = Array.isArray(data.items) ? data.items : [];
       appState.importedFiltered = Number(data.filtered || 0);
       appState.importedTotal = Number(data.total || 0);
+      // Prune stale selected IDs when viewing unfiltered full page so Set cannot grow unbounded
+      if (!q && state === 'all' && proj === 'all' && appState.importedItems.length >= appState.importedTotal) {
+        const aliveIds = new Set(appState.importedItems.map((i) => i.cli_uuid));
+        for (const sid of Array.from(appState.selectedIds)) {
+          if (!aliveIds.has(sid)) appState.selectedIds.delete(sid);
+        }
+      }
       if (data.counts) {
         appState.summary = { ...(appState.summary || {}), ...data.counts };
         renderStatusHeader();
       }
       renderHistoryList();
-    } catch {
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
       // Ignore transient poll error
+    } finally {
+      if (appState.importedAbort === controller) {
+        appState.importedAbort = null;
+      }
     }
   }
 
@@ -1016,6 +1059,7 @@
         showToast(t('errSaveFailed') + (data && data.error ? data.error : 'error'), true);
         return false;
       }
+      appState.stateReqSeq += 1; // discard state snapshots requested before this save
       appState.serverConfig = deepClone(data.config);
       appState.draft = deepClone(data.config);
       renderForm();
@@ -1038,6 +1082,7 @@
         showToast(t('errSaveFailed') + (data && data.error ? data.error : 'error'), true);
         return;
       }
+      appState.stateReqSeq += 1; // discard state snapshots requested before this reset
       appState.serverConfig = deepClone(data.config);
       appState.draft = deepClone(data.config);
       renderForm();
@@ -1498,10 +1543,10 @@
       });
     });
 
-    // Periodic lightweight status poll while visible
+    // Periodic lightweight status poll while visible (never stacked on a pending request)
     appState.pollTimer = setInterval(() => {
       if (document.visibilityState === 'visible') {
-        loadState({ preserveDraft: true });
+        loadState({ preserveDraft: true, fromPoll: true });
       }
     }, POLL_MS);
   }
