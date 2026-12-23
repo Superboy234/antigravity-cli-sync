@@ -67,6 +67,14 @@ STATUS_FILENAME = "cli_sync_status.json"
 IMPORT_MAP_FILENAME = "cli_import_map.json"
 WATCH_LOCK_FILENAME = "cli_sync_watch.lock"
 
+# Bounded I/O: every file and RPC response this script parses is capped so a corrupt or
+# runaway input cannot exhaust memory. Real files are orders of magnitude smaller.
+MAX_CONFIG_BYTES = 4 * 1024 * 1024  # 4 MiB (config + App project registry JSON)
+MAX_PBTXT_BYTES = 2 * 1024 * 1024  # 2 MiB
+MAX_IMPORT_MAP_BYTES = 32 * 1024 * 1024  # 32 MiB
+MAX_RPC_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_PREVIEW_CHARS = 512
+
 SECONDS_PER_YEAR = 365 * 86400
 MIN_SORT_YEARS = 1
 MAX_SORT_YEARS = 25
@@ -131,6 +139,44 @@ GENERIC_LEAF_DIRS = {
 
 def _now_utc_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _read_text_bounded(path: Path, *, max_bytes: int) -> str:
+    """Read a UTF-8 text file (optional BOM stripped) of at most `max_bytes` bytes.
+
+    Raises ValueError when the file is larger and UnicodeDecodeError when it is not UTF-8.
+    The read is binary, so line endings are returned untouched. On Windows a concurrent
+    atomic replace of the file surfaces as a transient PermissionError (sharing violation),
+    which is retried with a short backoff before giving up.
+    """
+    attempts = 6 if os.name == "nt" else 1
+    for attempt in range(attempts):
+        try:
+            with open(path, "rb") as fh:
+                size = os.fstat(fh.fileno()).st_size
+                if size > max_bytes:
+                    raise ValueError(f"{path.name} exceeds the {max_bytes}-byte safety limit ({size} bytes)")
+                raw = fh.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise ValueError(f"{path.name} exceeds the {max_bytes}-byte safety limit")
+            return raw.decode("utf-8-sig")
+        except PermissionError:
+            if attempt >= attempts - 1:
+                raise
+            time.sleep(0.005 * (2**attempt))
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _read_text_prefix(path: Path, *, max_bytes: int) -> str:
+    """Best-effort read of at most the first `max_bytes` bytes, decoded leniently.
+
+    For metadata probes only: the result may be truncated, so it must never be written back.
+    """
+    with open(path, "rb") as fh:
+        raw = fh.read(max_bytes)
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    return raw.decode("utf-8", errors="replace")
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -330,6 +376,7 @@ class HotConfigLoader:
         self._last_good_config: Dict[str, Any] = default_config()
         self._last_error: Optional[str] = None
         self._last_warnings: List[str] = []
+        self._retry_read = False
 
     def _current_stat(self) -> Optional[Tuple[int, int]]:
         try:
@@ -357,8 +404,9 @@ class HotConfigLoader:
         Returns `(effective_config, changed, error_message)`.
         """
         cur_stat = self._current_stat()
-        if self._loaded_once and cur_stat == self._last_stat:
+        if self._loaded_once and cur_stat == self._last_stat and not self._retry_read:
             return copy.deepcopy(self._last_good_config), False, self._last_error
+        self._retry_read = False
 
         was_loaded = self._loaded_once
         prev_stat = self._last_stat
@@ -378,10 +426,13 @@ class HotConfigLoader:
             return copy.deepcopy(self._last_good_config), changed, None
 
         try:
-            raw_text = self.config_path.read_text(encoding="utf-8")
+            raw_text = _read_text_bounded(self.config_path, max_bytes=MAX_CONFIG_BYTES)
             parsed = json.loads(raw_text)
         except Exception as e:
             err = f"Failed to parse {self.config_path.name}: {e}"
+            # The file could not even be read (locked, AV scan, vanished mid-swap): its stat may
+            # never change again, so re-attempt on the next call instead of caching the failure.
+            self._retry_read = isinstance(e, OSError)
             self._last_error = err
             if not quiet:
                 print(
@@ -521,31 +572,49 @@ def extract_folder_tag(uris: List[str]) -> str:
     return ""
 
 
+def _load_project_json(path: Path) -> Optional[Dict[str, Any]]:
+    """Return an App project registry file as a dict, or None when unreadable/oversized/not an object."""
+    try:
+        obj = json.loads(_read_text_bounded(path, max_bytes=MAX_CONFIG_BYTES))
+    except Exception:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _project_id_and_name(obj: Dict[str, Any], path: Path) -> Tuple[str, str]:
+    raw_id = obj.get("id")
+    pid = raw_id if isinstance(raw_id, str) and raw_id else path.stem
+    raw_name = obj.get("name")
+    pname = raw_name if isinstance(raw_name, str) and raw_name else pid
+    return pid, pname
+
+
 def load_app_projects(projects_dir: Path) -> List[Tuple[str, str, str]]:
     """Return list of (normalized_folder_path, project_id, project_name), longest path first."""
     entries: List[Tuple[str, str, str]] = []
     if not projects_dir.exists():
         return entries
     for p in projects_dir.glob("*.json"):
-        try:
-            obj = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
+        obj = _load_project_json(p)
+        if obj is None:
             continue
-        pid = obj.get("id") or p.stem
+        pid, pname = _project_id_and_name(obj, p)
         if pid in (DEFAULT_CLI_PROJECT_ID, STANDALONE_PROJECT_ID):
             continue
-        pname = obj.get("name") or pid
-        resources = (obj.get("projectResources") or {}).get("resources") or []
+        proj_res = obj.get("projectResources")
+        resources = proj_res.get("resources") if isinstance(proj_res, dict) else None
+        if not isinstance(resources, list):
+            continue
         for r in resources:
             if not isinstance(r, dict):
                 continue
             for key in ("gitFolder", "localFolder", "folder"):
                 sub = r.get(key)
-                if isinstance(sub, dict) and sub.get("folderUri"):
+                if isinstance(sub, dict) and isinstance(sub.get("folderUri"), str) and sub["folderUri"]:
                     norm = normalize_uri_to_path(sub["folderUri"])
                     if norm:
                         entries.append((norm, pid, pname))
-            if r.get("folderUri"):
+            if isinstance(r.get("folderUri"), str) and r["folderUri"]:
                 norm = normalize_uri_to_path(r["folderUri"])
                 if norm:
                     entries.append((norm, pid, pname))
@@ -562,12 +631,10 @@ def load_project_name_map(projects_dir: Path) -> Dict[str, str]:
     if not projects_dir.exists():
         return names
     for p in projects_dir.glob("*.json"):
-        try:
-            obj = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
+        obj = _load_project_json(p)
+        if obj is None:
             continue
-        pid = obj.get("id") or p.stem
-        pname = obj.get("name") or pid
+        pid, pname = _project_id_and_name(obj, p)
         names[pid] = pname
     return names
 
@@ -968,8 +1035,9 @@ def load_cli_previews(cli_summary_db: Path) -> Dict[str, Tuple[str, str]]:
             try:
                 con.execute("PRAGMA query_only = ON")
                 for cid, title, preview in con.execute(
-                    "SELECT conversation_id, COALESCE(title, ''), COALESCE(preview, '') "
-                    "FROM conversation_summaries"
+                    "SELECT conversation_id, SUBSTR(COALESCE(title, ''), 1, ?), "
+                    "SUBSTR(COALESCE(preview, ''), 1, ?) FROM conversation_summaries",
+                    (MAX_PREVIEW_CHARS, MAX_PREVIEW_CHARS),
                 ):
                     res[cid] = (title, preview)
             finally:
@@ -1191,7 +1259,7 @@ def read_pbtxt_metadata(pbtxt_path: Path) -> Dict[str, Any]:
     if not pbtxt_path.exists():
         return info
     try:
-        txt = pbtxt_path.read_text(encoding="utf-8")
+        txt = _read_text_prefix(pbtxt_path, max_bytes=MAX_PBTXT_BYTES)
     except Exception:
         return info
 
@@ -1236,13 +1304,14 @@ def patch_pbtxt_file(
     archived: Optional[bool] = None,
     add_tags: Optional[List[str]] = None,
 ) -> None:
-    """Update selected fields in a single-line or multi-line `.pbtxt` file while preserving all others."""
+    """Update selected fields in a single-line or multi-line `.pbtxt` file while preserving all others.
+
+    Raises (OSError / ValueError) and leaves the file untouched when an existing file cannot be
+    read in full: rewriting from a partial or empty view would silently drop the App's own fields.
+    """
     txt = ""
     if pbtxt_path.exists():
-        try:
-            txt = pbtxt_path.read_text(encoding="utf-8")
-        except Exception:
-            txt = ""
+        txt = _read_text_bounded(pbtxt_path, max_bytes=MAX_PBTXT_BYTES).replace("\r\n", "\n")
 
     entries = _scan_pbtxt_entries(txt)
     existing_tags: List[str] = []
@@ -1480,13 +1549,17 @@ def call_conversation_rpc(method: str, payload: Dict[str, Any]) -> Tuple[bool, A
     )
     try:
         with urllib.request.urlopen(req, timeout=8.0) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            if 200 <= resp.status < 300:
-                try:
-                    return True, json.loads(body) if body.strip() else {}, "ok"
-                except json.JSONDecodeError:
-                    return True, {}, "ok"
-            return False, None, f"http_{resp.status}"
+            if not (200 <= resp.status < 300):
+                return False, None, f"http_{resp.status}"
+            raw_resp = resp.read(MAX_RPC_RESPONSE_BYTES + 1)
+            if len(raw_resp) > MAX_RPC_RESPONSE_BYTES:
+                # The server already accepted the call; only the (unneeded) oversized body is dropped.
+                return True, {}, "ok_response_truncated"
+            body = raw_resp.decode("utf-8", errors="replace")
+            try:
+                return True, json.loads(body) if body.strip() else {}, "ok"
+            except json.JSONDecodeError:
+                return True, {}, "ok"
     except urllib.error.HTTPError as e:
         return False, None, f"http_{e.code}"
     except Exception as e:
@@ -1783,7 +1856,7 @@ def load_import_map(map_path: Path) -> Dict[str, dict]:
     if not map_path.exists():
         return {}
     try:
-        data = json.loads(map_path.read_text(encoding="utf-8"))
+        data = json.loads(_read_text_bounded(map_path, max_bytes=MAX_IMPORT_MAP_BYTES))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
