@@ -73,6 +73,7 @@ WATCH_LOCK_FILENAME = "cli_sync_watch.lock"
 MAX_CONFIG_BYTES = 4 * 1024 * 1024  # 4 MiB (config + App project registry JSON)
 MAX_PBTXT_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_IMPORT_MAP_BYTES = 32 * 1024 * 1024  # 32 MiB
+MAX_ACTION_REQUEST_BYTES = 1024 * 1024  # 1 MiB
 MAX_RPC_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_PREVIEW_CHARS = 512
 SQLITE_BACKUP_SECONDS = 2.0  # longest wait for a locked source, per attempt
@@ -386,7 +387,11 @@ def normalize_config(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
 
 
 class HotConfigLoader:
-    """Stat-based hot config loader resilient to missing or malformed JSON files."""
+    """Stat-based hot config loader resilient to missing or malformed JSON files.
+
+    A broken file keeps the last valid configuration. If there is none yet, syncing is paused:
+    the defaults would import everything although the user's file may say `enabled: false`.
+    """
 
     def __init__(self, config_path: Path) -> None:
         self.config_path = config_path
@@ -416,6 +421,17 @@ class HotConfigLoader:
     @property
     def last_error(self) -> Optional[str]:
         return self._last_error
+
+    def _keep_last_good(
+        self, err: str, was_loaded: bool, quiet: bool
+    ) -> Tuple[Dict[str, Any], bool, Optional[str]]:
+        if not was_loaded:
+            self._last_good_config["enabled"] = False
+        if not quiet and err != self._last_error:
+            state = "keeping last valid configuration" if was_loaded else "sync is paused until it is fixed"
+            print(f"[WARN] {err}; {state}.", flush=True)
+        self._last_error = err
+        return copy.deepcopy(self._last_good_config), False, err
 
     def load_if_changed(self, *, quiet: bool = False) -> Tuple[Dict[str, Any], bool, Optional[str]]:
         """Reload config only when file stat changes.
@@ -452,23 +468,11 @@ class HotConfigLoader:
             # The file could not even be read (locked, AV scan, vanished mid-swap): its stat may
             # never change again, so re-attempt on the next call instead of caching the failure.
             self._retry_read = isinstance(e, OSError)
-            self._last_error = err
-            if not quiet:
-                print(
-                    f"[WARN] {err}; keeping last valid configuration.",
-                    flush=True,
-                )
-            return copy.deepcopy(self._last_good_config), False, err
+            return self._keep_last_good(err, was_loaded, quiet)
 
         if not isinstance(parsed, dict):
             err = f"Invalid {self.config_path.name}: root must be a JSON object"
-            self._last_error = err
-            if not quiet:
-                print(
-                    f"[WARN] {err}; keeping last valid configuration.",
-                    flush=True,
-                )
-            return copy.deepcopy(self._last_good_config), False, err
+            return self._keep_last_good(err, was_loaded, quiet)
 
         cfg, warnings = normalize_config(parsed)
         changed = (not was_loaded) or (cfg != self._last_good_config) or (self._last_error is not None)
@@ -1172,6 +1176,9 @@ def _unescape_pbtxt_string(raw: str) -> str:
     return "".join(out)
 
 
+_PBTXT_FIELD_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
 def _scan_pbtxt_entries(txt: str) -> List[Tuple[str, str, str]]:
     """Tokenize top-level protobuf text-format fields (single-line or multi-line).
 
@@ -1241,7 +1248,7 @@ def _scan_pbtxt_entries(txt: str) -> List[Tuple[str, str, str]]:
             field_name = txt[pos : end_br + 1]
             pos = end_br + 1
         else:
-            m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", txt[pos:])
+            m = _PBTXT_FIELD_NAME_RE.match(txt, pos)
             if not m:
                 # Skip unrecognized token to guarantee progress
                 pos += 1
@@ -3485,21 +3492,26 @@ class StatusReporter:
 
 
 def consume_action_request(req_path: Path) -> Optional[Tuple[Optional[Dict[str, Any]], Optional[str]]]:
-    """Read and remove a queued action request file atomically if present."""
-    if not req_path.exists():
-        return None
+    """Take the pending action request, if any, and return `(request, error)`.
+
+    The file is claimed by renaming it, so it runs at most once and a request written meanwhile
+    is not deleted unread. Whatever is wrong with it becomes an error, never an exception: it
+    would otherwise be there again after every restart.
+    """
+    claimed = req_path.with_name(f".{req_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.claimed")
     try:
-        raw_text = req_path.read_text(encoding="utf-8")
+        os.replace(req_path, claimed)
     except OSError:
-        return None
+        return None  # none there, or still being written: look again on the next tick
     try:
-        req_path.unlink()
-    except OSError:
-        pass
-    try:
-        parsed = json.loads(raw_text)
-    except Exception as e:
+        parsed = json.loads(_read_text_bounded(claimed, max_bytes=MAX_ACTION_REQUEST_BYTES))
+    except (OSError, ValueError, RecursionError) as e:
         return None, f"Invalid action request JSON: {e}"
+    finally:
+        try:
+            claimed.unlink()
+        except OSError:
+            pass
     if not isinstance(parsed, dict) or not parsed.get("action"):
         return None, "Action request must be a JSON object with an 'action' field"
     return parsed, None
