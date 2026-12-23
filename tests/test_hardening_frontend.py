@@ -375,11 +375,12 @@ const APP_INTERNALS = [
   'runAction',
   'runTwoStepPrune',
   'syncThemeFromHost',
+  'showToast',
 ];
 
 // Settings page (ui/app.js). With boot=true the two boot requests are answered
 // from the fixture and the fetch log is cleared, so a scenario starts idle.
-async function loadApp({ boot = true, abortController = true } = {}) {
+async function loadApp({ boot = true, abortController = true, mutationObserver = true } = {}) {
   const timers = makeTimers();
   const observers = [];
   const doc = makeDocument({ autoCreate: true });
@@ -393,7 +394,6 @@ async function loadApp({ boot = true, abortController = true } = {}) {
     fetch: fetchStub,
     Headers,
     URLSearchParams,
-    MutationObserver: makeMutationObserverClass(observers),
     getComputedStyle: () => ({ color: 'rgb(0, 0, 0)' }),
     setTimeout: timers.setTimeout,
     clearTimeout: timers.clearTimeout,
@@ -407,6 +407,7 @@ async function loadApp({ boot = true, abortController = true } = {}) {
     },
   });
   if (abortController) win.AbortController = AbortController;
+  if (mutationObserver) win.MutationObserver = makeMutationObserverClass(observers);
   win.window = win;
   doc.getElementById('hist-state').value = 'all';
   doc.getElementById('hist-project').value = 'all';
@@ -1281,6 +1282,99 @@ class SettingsPageSerializationTests(NodeScenarioTestCase):
             assert.strictEqual(app.el('btn-reset').disabled, false);
             assert.strictEqual(st.saving, false);
             assert.strictEqual(st.draft.interval, 3);
+        """,
+    }
+
+
+class SettingsPageLifecycleTests(NodeScenarioTestCase):
+    """ui/app.js: timers, observers and pending requests follow the page's lifecycle."""
+
+    SCENARIOS = {
+        "pagehide_stops_all_background_work": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            app.api.loadImported();
+            await h.flush();
+            const history = app.pending('GET', '/api/imported')[0];
+            app.el('hist-search').dispatch('input');
+            app.api.showToast('hello');
+            assert.strictEqual(app.timers.count(), 3, 'poll interval, toast timer and search debounce are live');
+            const themeObserver = app.observers[0];
+            assert.strictEqual(themeObserver.connected, true);
+
+            app.win.dispatch('pagehide', { persisted: true });
+            await h.flush();
+            assert.strictEqual(app.timers.count(), 0, 'no timer may outlive pagehide');
+            assert.strictEqual(history.aborted, true, 'the pending history request is aborted');
+            assert.strictEqual(themeObserver.connected, false, 'the theme observer is disconnected');
+            assert.strictEqual(app.el('toast').classList.contains('hidden'), true, 'no toast is stranded without its timer');
+            assert.strictEqual(st.pollTimer, null);
+            assert.strictEqual(st.searchDebounce, null);
+            assert.strictEqual(st.importedAbort, null);
+            assert.strictEqual(st.themeObserver, null);
+
+            app.win.dispatch('pagehide', { persisted: false }); // idempotent
+            assert.strictEqual(app.timers.count(), 0);
+        """,
+        "back_forward_cache_restore_resumes_background_work": r"""
+            const app = await h.loadApp();
+            app.win.dispatch('pagehide', { persisted: true });
+            assert.strictEqual(app.pollIds().length, 0);
+
+            app.doc.documentElement.style.setProperty('--background', 'rgb(0, 0, 0)'); // host theme changed meanwhile
+            app.win.dispatch('pageshow', { persisted: true });
+            await h.flush();
+            assert.strictEqual(app.pollIds().length, 1, 'the status poll is re-armed after a restore');
+            assert.strictEqual(app.observers.filter((o) => o.connected).length, 1, 'the theme observer is re-attached');
+            assert.strictEqual(app.doc.documentElement.dataset.theme, 'dark', 'the theme is re-read on restore');
+            assert.strictEqual(app.pending('GET', '/api/state').length, 1, 'stale state is refreshed on restore');
+            assert.strictEqual(app.pending('GET', '/api/imported').length, 1, 'stale history is refreshed on restore');
+            app.pending('GET', '/api/state')[0].respond(app.state());
+            app.pending('GET', '/api/imported')[0].respond(h.clone(h.fixture.imported));
+            await h.flush();
+
+            app.firePoll();
+            await h.flush();
+            assert.strictEqual(app.pending('GET', '/api/state').length, 1, 'the re-armed poll polls');
+
+            app.win.dispatch('pageshow', { persisted: true }); // restore without a pagehide in between
+            assert.strictEqual(app.pollIds().length, 1, 'never two poll intervals');
+            assert.strictEqual(app.observers.filter((o) => o.connected).length, 1, 'never two theme observers');
+        """,
+        "first_pageshow_does_not_repeat_the_boot": r"""
+            const app = await h.loadApp();
+            app.win.dispatch('pageshow', { persisted: false });
+            await h.flush();
+            assert.strictEqual(app.pollIds().length, 1);
+            assert.strictEqual(app.observers.filter((o) => o.connected).length, 1);
+            assert.strictEqual(app.fetch.calls.length, 0, 'the initial pageshow must not repeat the boot requests');
+        """,
+        "search_keystrokes_share_one_tracked_debounce_timer": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            const search = app.el('hist-search');
+            search.value = 'a';
+            search.dispatch('input');
+            search.value = 'ab';
+            search.dispatch('input');
+            const debounce = app.timers.ids((t) => t.kind === 'timeout' && t.delay === 180);
+            assert.strictEqual(debounce.length, 1, 'keystrokes share one debounce timer');
+            assert.strictEqual(st.searchDebounce, debounce[0], 'the timer is tracked so pagehide can cancel it');
+            app.timers.fire(debounce[0]);
+            await h.flush();
+            assert.strictEqual(st.searchDebounce, null, 'the handle is cleared once the timer fired');
+            const requests = app.fetch.by('GET', '/api/imported');
+            assert.strictEqual(requests.length, 1);
+            assert.ok(requests[0].url.includes('q=ab&'), requests[0].url);
+        """,
+        "page_works_without_mutation_observer": r"""
+            const app = await h.loadApp({ mutationObserver: false });
+            assert.strictEqual(app.api.appState.themeObserver, null);
+            app.win.dispatch('pagehide', { persisted: true });
+            app.win.dispatch('pageshow', { persisted: true });
+            await h.flush();
+            assert.strictEqual(app.pollIds().length, 1);
+            assert.strictEqual(app.api.appState.themeObserver, null);
         """,
     }
 

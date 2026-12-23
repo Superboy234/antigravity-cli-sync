@@ -394,8 +394,10 @@
     stateLoadsInFlight: 0,
     importedReqSeq: 0,
     importedAbort: null,
+    searchDebounce: null,
     toastTimer: null,
     pollTimer: null,
+    themeObserver: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -427,11 +429,17 @@
     document.documentElement.dataset.theme = lum < 0.5 ? 'dark' : 'light';
   }
 
+  function startThemeObserver() {
+    if (appState.themeObserver || typeof MutationObserver === 'undefined') return;
+    appState.themeObserver = new MutationObserver(syncThemeFromHost);
+    appState.themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['style'],
+    });
+  }
+
   syncThemeFromHost();
-  new MutationObserver(syncThemeFromHost).observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ['style'],
-  });
+  startThemeObserver();
 
   // ---------- Secure API Fetch ----------
   function getCsrfMetaToken() {
@@ -1287,6 +1295,57 @@
     }
   }
 
+  // ---------- Background work lifecycle ----------
+  function startStatusPoll() {
+    if (appState.pollTimer) return;
+    // Periodic lightweight status poll while visible (never stacked on a pending request)
+    appState.pollTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadState({ preserveDraft: true, fromPoll: true });
+      }
+    }, POLL_MS);
+  }
+
+  // The page is going away: either unloading or being parked in the back/forward cache.
+  function stopBackgroundWork() {
+    if (appState.pollTimer) {
+      clearInterval(appState.pollTimer);
+      appState.pollTimer = null;
+    }
+    if (appState.toastTimer) {
+      clearTimeout(appState.toastTimer);
+      appState.toastTimer = null;
+      // Its timer is gone, so do not leave the toast on screen for a later restore.
+      $('toast').classList.add('hidden');
+    }
+    if (appState.searchDebounce) {
+      clearTimeout(appState.searchDebounce);
+      appState.searchDebounce = null;
+    }
+    if (appState.importedAbort) {
+      try {
+        appState.importedAbort.abort();
+      } catch {
+        // Ignore
+      }
+      appState.importedAbort = null;
+    }
+    if (appState.themeObserver) {
+      appState.themeObserver.disconnect();
+      appState.themeObserver = null;
+    }
+  }
+
+  // A page restored from the back/forward cache does not run its boot code again:
+  // re-arm what `pagehide` stopped and refresh the data that went stale meanwhile.
+  function resumeBackgroundWork() {
+    syncThemeFromHost();
+    startThemeObserver();
+    startStatusPoll();
+    loadState({ preserveDraft: true });
+    loadImported();
+  }
+
   // ---------- Event Bindings ----------
   function bindEvents() {
     // Tabs
@@ -1536,10 +1595,12 @@
     $('btn-remove-imported').addEventListener('click', () => runTwoStepPrune(true));
 
     // History filter & selection
-    let searchDebounce = null;
     $('hist-search').addEventListener('input', () => {
-      if (searchDebounce) clearTimeout(searchDebounce);
-      searchDebounce = setTimeout(loadImported, 180);
+      if (appState.searchDebounce) clearTimeout(appState.searchDebounce);
+      appState.searchDebounce = setTimeout(() => {
+        appState.searchDebounce = null;
+        loadImported();
+      }, 180);
     });
     $('hist-state').addEventListener('change', loadImported);
     $('hist-project').addEventListener('change', loadImported);
@@ -1567,12 +1628,11 @@
       });
     });
 
-    // Periodic lightweight status poll while visible (never stacked on a pending request)
-    appState.pollTimer = setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        loadState({ preserveDraft: true, fromPoll: true });
-      }
-    }, POLL_MS);
+    startStatusPoll();
+    window.addEventListener('pagehide', stopBackgroundWork);
+    window.addEventListener('pageshow', (event) => {
+      if (event && event.persisted) resumeBackgroundWork();
+    });
   }
 
   // ---------- Boot ----------
