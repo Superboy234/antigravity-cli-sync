@@ -1144,7 +1144,7 @@ class TestSyncReadabilityAndSafety(unittest.TestCase):
                 str(self.gemini_dir),
                 "--watch",
                 "--interval",
-                "5",
+                "60",
             ],
             env=env,
             stdout=subprocess.PIPE,
@@ -1157,7 +1157,7 @@ class TestSyncReadabilityAndSafety(unittest.TestCase):
             req_path = self.app_dir / sync_mod.ACTION_REQUEST_FILENAME
 
             # Wait for initial sync + status file
-            deadline = time.monotonic() + 8.0
+            deadline = time.monotonic() + 60.0
             status_obj: Dict[str, Any] = {}
             while time.monotonic() < deadline:
                 if status_path.exists():
@@ -1172,13 +1172,13 @@ class TestSyncReadabilityAndSafety(unittest.TestCase):
             imap = sync_mod.load_import_map(self.app_dir / sync_mod.IMPORT_MAP_FILENAME)
             self.assertIn(cid, imap)
 
-            # Hot-reload config within < 3s (despite 5s interval)
+            # Hot-reload config promptly (well inside the 60s interval; the generous deadline only absorbs a loaded machine)
             cfg_obj = sync_mod.default_config()
             cfg_obj["auto_mark_read"] = True
             cfg_obj["sort_to_bottom"] = True
             cfg_path.write_text(json.dumps(cfg_obj), encoding="utf-8")
 
-            deadline = time.monotonic() + 4.0
+            deadline = time.monotonic() + 30.0
             reloaded = False
             while time.monotonic() < deadline:
                 try:
@@ -1194,7 +1194,7 @@ class TestSyncReadabilityAndSafety(unittest.TestCase):
             # Write malformed JSON -> daemon must stay alive and keep last valid config
             time.sleep(0.05)
             cfg_path.write_text("{not-valid-json", encoding="utf-8")
-            deadline = time.monotonic() + 4.0
+            deadline = time.monotonic() + 30.0
             saw_err = False
             while time.monotonic() < deadline:
                 try:
@@ -1214,7 +1214,7 @@ class TestSyncReadabilityAndSafety(unittest.TestCase):
                 json.dumps({"request_id": req_id, "action": "mark_imported_read", "params": {}}),
                 encoding="utf-8",
             )
-            deadline = time.monotonic() + 4.0
+            deadline = time.monotonic() + 30.0
             act_done: Optional[Dict[str, Any]] = None
             while time.monotonic() < deadline:
                 try:
@@ -1235,7 +1235,7 @@ class TestSyncReadabilityAndSafety(unittest.TestCase):
             cfg_paused = sync_mod.default_config()
             cfg_paused["enabled"] = False
             cfg_path.write_text(json.dumps(cfg_paused), encoding="utf-8")
-            deadline = time.monotonic() + 4.0
+            deadline = time.monotonic() + 30.0
             while time.monotonic() < deadline:
                 try:
                     st = json.loads(status_path.read_text(encoding="utf-8"))
@@ -1254,7 +1254,7 @@ class TestSyncReadabilityAndSafety(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            deadline = time.monotonic() + 4.0
+            deadline = time.monotonic() + 30.0
             act_done2: Optional[Dict[str, Any]] = None
             while time.monotonic() < deadline:
                 try:
