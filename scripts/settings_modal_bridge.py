@@ -4,7 +4,9 @@
 Architecture & safety guarantees:
 - Pure Python 3 standard library (includes a minimal RFC 6455 loopback WebSocket client).
 - Strictly loopback-only (`127.0.0.1`, `localhost`, `::1`); non-loopback CDP URLs are rejected.
-- Verifies an Antigravity host window fingerprint before injecting UI or registering bindings.
+- Only attaches to vscode-file or exact-loopback pages, and verifies an Antigravity host window
+  fingerprint before injecting UI or registering bindings.
+- Re-validates the page URL for every binding call and navigation; detaches when it stops matching.
 - Uses CDP `Runtime.addBinding` (`__cliSyncBridgeCall`) so the Settings modal communicates
   directly with `SettingsStore` without any cross-origin fetch or iframe CSP issues.
 - Fails completely silently with gentle backoff when no CDP port is active (never interrupts
@@ -33,15 +35,21 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 BINDING_NAME = "__cliSyncBridgeCall"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024  # 16 MiB safety cap
+MAX_WS_CONTROL_PAYLOAD_BYTES = 125  # RFC 6455 section 5.5
+MAX_WS_FRAGMENTS = 4096
+WS_BUF_SHRINK_THRESHOLD = 256 * 1024
+# Applies to every socket call. Reads just poll again; for sends it is the budget for one whole frame,
+# so it must stay well above the time a busy renderer needs to drain the injector source.
+WS_IO_TIMEOUT_SEC = 10.0
+MAX_CDP_TARGETS_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap for /json/list
+MAX_CDP_TARGETS_COUNT = 256
+MAX_PENDING_CDP_CALLS = 256
+MAX_CONCURRENT_BINDING_CALLS = 16
+MAX_BINDING_PAYLOAD_BYTES = 512 * 1024  # 512 KiB
+MAX_INJECTOR_SOURCE_BYTES = 4 * 1024 * 1024  # 4 MiB
+MAX_SKIPPED_TARGETS = 512
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-ALLOWED_PAGE_PREFIXES = (
-    "http://127.0.0.1",
-    "https://127.0.0.1",
-    "http://localhost",
-    "https://localhost",
-    "vscode-file://",
-)
 
 HOST_FINGERPRINT_EXPR = """(() => {
   try {
@@ -82,6 +90,27 @@ def validate_loopback_url(url: str, *, allowed_schemes: Tuple[str, ...]) -> urll
     if parsed.port is None or not (1 <= parsed.port <= 65535):
         raise ValueError(f"Invalid loopback port in URL: {url!r}")
     return parsed
+
+
+def is_trusted_page_url(url: Any) -> bool:
+    """Return True only for the App's own origins: vscode-file, or http(s) on an exact loopback host.
+
+    The host is compared as a whole. A prefix match would also accept `localhost.evil.example`
+    or `127.0.0.1@evil.example`.
+    """
+    if not isinstance(url, str) or any(ch <= " " or ch in "\\\x7f" for ch in url):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        parts.port  # raises ValueError when out of range
+    except ValueError:
+        return False
+    if "@" in parts.netloc:
+        return False
+    if parts.scheme == "vscode-file":
+        return True
+    return parts.scheme in ("http", "https") and host in LOOPBACK_HOSTS
 
 
 def extract_jsonc_int_property(raw: str, prop_name: str) -> Optional[int]:
@@ -169,9 +198,13 @@ def discover_cdp_ports(
     explicit_cdp_port: Optional[int] = None,
     home_dir: Optional[Path] = None,
     port_files: Optional[Sequence[Path]] = None,
-    include_fallback_ports: bool = True,
+    include_fallback_ports: bool = False,
 ) -> List[Tuple[str, int]]:
-    """Return prioritized deduplicated list of `(loopback_host, port)` CDP endpoints."""
+    """Return prioritized deduplicated list of `(loopback_host, port)` CDP endpoints.
+
+    The well-known ports 9222/9223 are opt-in: without a hint from the App they may belong to any
+    browser or local process.
+    """
     endpoints: List[Tuple[str, int]] = []
     seen: Set[Tuple[str, int]] = set()
 
@@ -231,18 +264,30 @@ def discover_cdp_ports(
     return endpoints
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
 def fetch_cdp_targets(host: str, port: int, *, timeout: float = 0.6) -> List[Dict[str, Any]]:
     if not _is_loopback_host(host):
         raise ValueError(f"Refusing non-loopback CDP host: {host!r}")
     url_host = f"[{host}]" if ":" in host else host
     url = f"http://{url_host}:{port}/json/list"
     req = urllib.request.Request(url, method="GET")
+    # Strictly this loopback endpoint: no HTTP_PROXY / system proxy and no redirects to elsewhere.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirects)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return []
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return [t for t in data if isinstance(t, dict)] if isinstance(data, list) else []
+            raw = resp.read(MAX_CDP_TARGETS_BYTES + 1)
+            if len(raw) > MAX_CDP_TARGETS_BYTES:
+                return []
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+            if not isinstance(data, list):
+                return []
+            return [t for t in data[:MAX_CDP_TARGETS_COUNT] if isinstance(t, dict)]
     except Exception:
         return []
 
@@ -261,9 +306,7 @@ def is_candidate_page_target(target: Dict[str, Any]) -> bool:
 
     page_url = str(target.get("url") or "").strip()
     title = str(target.get("title") or "")
-    if not page_url or page_url.startswith("devtools://") or "Launchpad" in title:
-        return False
-    return any(page_url.startswith(prefix) for prefix in ALLOWED_PAGE_PREFIXES)
+    return "Launchpad" not in title and is_trusted_page_url(page_url)
 
 
 class LoopbackWebSocketClient:
@@ -286,66 +329,87 @@ class LoopbackWebSocketClient:
 
     def connect(self) -> None:
         sock = socket.create_connection((self.host, self.port), timeout=self.connect_timeout)
-        sock.settimeout(self.connect_timeout)
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        host_hdr = f"[{self.host}]:{self.port}" if ":" in self.host else f"{self.host}:{self.port}"
-        req = (
-            f"GET {self.path} HTTP/1.1\r\n"
-            f"Host: {host_hdr}\r\n"
-            f"Upgrade: websocket\r\n"
-            f"Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n\r\n"
-        ).encode("ascii")
-        sock.sendall(req)
+        try:
+            sock.settimeout(self.connect_timeout)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            host_hdr = f"[{self.host}]:{self.port}" if ":" in self.host else f"{self.host}:{self.port}"
+            req = (
+                f"GET {self.path} HTTP/1.1\r\n"
+                f"Host: {host_hdr}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(req)
 
-        raw = bytearray()
-        while b"\r\n\r\n" not in raw:
-            chunk = sock.recv(4096)
-            if not chunk:
+            raw = bytearray()
+            hs_deadline = time.monotonic() + max(2.0, self.connect_timeout * 2.0)
+            while b"\r\n\r\n" not in raw:
+                if time.monotonic() >= hs_deadline:
+                    raise TimeoutError("WebSocket handshake timed out")
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("WebSocket handshake closed before header completion")
+                raw.extend(chunk)
+                if len(raw) > 65536:
+                    raise ConnectionError("WebSocket handshake header too large")
+
+            sep = raw.index(b"\r\n\r\n")
+            header_text = raw[:sep].decode("iso-8859-1", errors="replace")
+            leftover = raw[sep + 4 :]
+
+            lines = header_text.split("\r\n")
+            if not lines or " 101 " not in lines[0]:
+                raise ConnectionError(f"WebSocket handshake failed: {lines[0] if lines else 'empty'}")
+
+            hdrs: Dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    hdrs[k.strip().lower()] = v.strip()
+
+            expected_accept = base64.b64encode(
+                hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            if hdrs.get("sec-websocket-accept") != expected_accept:
+                raise ConnectionError("Invalid Sec-WebSocket-Accept in WebSocket handshake")
+
+            sock.settimeout(WS_IO_TIMEOUT_SEC)
+        except Exception:
+            try:
                 sock.close()
-                raise ConnectionError("WebSocket handshake closed before header completion")
-            raw.extend(chunk)
-            if len(raw) > 65536:
-                sock.close()
-                raise ConnectionError("WebSocket handshake header too large")
-
-        sep = raw.index(b"\r\n\r\n")
-        header_text = raw[:sep].decode("iso-8859-1", errors="replace")
-        leftover = raw[sep + 4 :]
-
-        lines = header_text.split("\r\n")
-        if not lines or " 101 " not in lines[0]:
-            sock.close()
-            raise ConnectionError(f"WebSocket handshake failed: {lines[0] if lines else 'empty'}")
-
-        hdrs: Dict[str, str] = {}
-        for line in lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                hdrs[k.strip().lower()] = v.strip()
-
-        expected_accept = base64.b64encode(
-            hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
-        ).decode("ascii")
-        if hdrs.get("sec-websocket-accept") != expected_accept:
-            sock.close()
-            raise ConnectionError("Invalid Sec-WebSocket-Accept in WebSocket handshake")
-
-        sock.settimeout(None)
+            except OSError:
+                pass
+            raise
         self._sock = sock
         self._buf = bytearray(leftover)
+        self._buf_high_water = len(self._buf)
         self._closed = False
 
     def _read_exact(self, n: int) -> bytes:
-        assert self._sock is not None
+        if n == 0:
+            return b""
         while len(self._buf) < n:
-            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if self._closed:
+                raise EOFError("WebSocket closed")
+            sock = self._sock
+            if sock is None:
+                raise EOFError("WebSocket closed")
+            try:
+                chunk = sock.recv(min(65536, max(4096, n - len(self._buf))))
+            except socket.timeout:
+                continue
             if not chunk:
                 raise EOFError("WebSocket peer closed connection")
             self._buf.extend(chunk)
+            if len(self._buf) > self._buf_high_water:
+                self._buf_high_water = len(self._buf)
         out = bytes(self._buf[:n])
         del self._buf[:n]
+        if not self._buf and self._buf_high_water > WS_BUF_SHRINK_THRESHOLD:
+            self._buf = bytearray()
+            self._buf_high_water = 0
         return out
 
     def _send_frame(self, opcode: int, payload: bytes) -> None:
@@ -366,7 +430,16 @@ class LoopbackWebSocketClient:
                 header.extend(struct.pack("!Q", length))
             header.extend(mask)
             masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-            self._sock.sendall(bytes(header) + masked)
+            try:
+                self._sock.sendall(bytes(header) + masked)
+            except OSError:
+                # Part of the frame may be on the wire already: the stream is unusable from here on.
+                self._closed = True
+                try:
+                    self._sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                raise
 
     def send_text(self, text: str) -> None:
         self._send_frame(0x1, text.encode("utf-8"))
@@ -392,8 +465,15 @@ class LoopbackWebSocketClient:
             elif length == 127:
                 length = struct.unpack("!Q", self._read_exact(8))[0]
 
-            if length > MAX_WS_MESSAGE_BYTES:
+            if opcode >= 0x8:
+                if not fin or length > MAX_WS_CONTROL_PAYLOAD_BYTES:
+                    raise ValueError(f"Invalid WebSocket control frame (opcode={opcode}, len={length})")
+            elif length > MAX_WS_MESSAGE_BYTES:
                 raise ValueError(f"WebSocket frame too large: {length} bytes")
+            elif opcode == 0x0 and collecting_text and (total_bytes + length) > MAX_WS_MESSAGE_BYTES:
+                raise ValueError(
+                    f"Fragmented WebSocket message would exceed max size ({total_bytes + length} bytes)"
+                )
 
             mask_key = self._read_exact(4) if masked else b""
             payload = self._read_exact(length) if length else b""
@@ -424,6 +504,8 @@ class LoopbackWebSocketClient:
                 if fin:
                     return payload.decode("utf-8", errors="replace")
             elif opcode == 0x0 and collecting_text:  # CONTINUATION
+                if len(fragments) >= MAX_WS_FRAGMENTS:
+                    raise ValueError(f"WebSocket message exceeded max fragment count ({MAX_WS_FRAGMENTS})")
                 total_bytes += len(payload)
                 if total_bytes > MAX_WS_MESSAGE_BYTES:
                     raise ValueError("Fragmented WebSocket message exceeded max size")
@@ -467,13 +549,19 @@ def handle_bridge_rpc(
         return 200, store.get_state_payload(mode="settings_modal")
 
     if method == "save_config":
-        saved, errors = store.save_config(payload)
+        try:
+            saved, errors = store.save_config(payload)
+        except TimeoutError as exc:
+            return 503, {"ok": False, "error": str(exc)}
         if errors or saved is None:
             return 400, {"ok": False, "error": "; ".join(errors), "errors": errors}
         return 200, {"ok": True, "config": saved}
 
     if method == "reset_config":
-        cfg = store.reset_config()
+        try:
+            cfg = store.reset_config()
+        except TimeoutError as exc:
+            return 503, {"ok": False, "error": str(exc)}
         return 200, {"ok": True, "config": cfg}
 
     if method == "get_imported":
@@ -530,9 +618,12 @@ class CDPTargetSession:
         self._ws = LoopbackWebSocketClient(ws_url)
         self._msg_id = 0
         self._msg_lock = threading.Lock()
-        self._pending: Dict[int, Tuple[threading.Event, List[Optional[Dict[str, Any]]]]] = {}
+        self._close_lock = threading.Lock()
+        self._pending: Dict[int, Tuple[threading.Event, List[Optional[Dict[str, Any]]], float]] = {}
+        self._binding_sem = threading.BoundedSemaphore(MAX_CONCURRENT_BINDING_CALLS)
         self._eval_script_id: Optional[str] = None
         self._alive = False
+        self._revoked = False
         self._reader_thread: Optional[threading.Thread] = None
 
     @property
@@ -568,6 +659,8 @@ class CDPTargetSession:
                     self.close(cleanup_dom=False)
                     return False
 
+            if not self._verify_page_or_detach():
+                return False
             self.call("Runtime.addBinding", {"name": BINDING_NAME})
             add_res = self.call(
                 "Page.addScriptToEvaluateOnNewDocument",
@@ -583,22 +676,60 @@ class CDPTargetSession:
                 {"expression": self.injector_source, "returnByValue": False},
                 timeout=4.0,
             )
-            return True
+            return self._alive
         except Exception:
             self.close(cleanup_dom=False)
             return False
+
+    def _current_page_url(self) -> Optional[str]:
+        """Return the tab's top-level URL as the browser reports it (page script cannot spoof it)."""
+        res = self.call("Page.getFrameTree", {}, timeout=2.0)
+        node: Any = res
+        for key in ("result", "frameTree", "frame", "url"):
+            node = node.get(key) if isinstance(node, dict) else None
+        if isinstance(node, str) and node:
+            return node
+        # Unresponsive renderer or no frame tree: ask the browser process instead.
+        endpoint = urllib.parse.urlsplit(self.ws_url)
+        for tgt in fetch_cdp_targets(endpoint.hostname or "", int(endpoint.port or 0), timeout=2.0):
+            if str(tgt.get("id") or "") == self.target_id:
+                return str(tgt.get("url") or "")
+        return None
+
+    def _verify_page_or_detach(self) -> bool:
+        """Re-validate the attached page; detach (fail closed) unless it is still the App's origin."""
+        url = None if self._revoked else self._current_page_url()
+        if is_trusted_page_url(url) and not self._revoked:
+            return True
+        self._revoked = True
+        self.close(cleanup_dom=False)
+        return False
+
+    def _prune_expired_pending_locked(self, now: Optional[float] = None) -> None:
+        cur = time.monotonic() if now is None else now
+        expired = [rid for rid, (_ev, _slot, deadline) in self._pending.items() if cur >= deadline]
+        for rid in expired:
+            entry = self._pending.pop(rid, None)
+            if entry is not None:
+                entry[0].set()
 
     def call(
         self, method: str, params: Optional[Dict[str, Any]] = None, *, timeout: float = 3.0
     ) -> Optional[Dict[str, Any]]:
         if not self._alive:
             return None
+        safe_timeout = max(0.05, float(timeout))
         ev = threading.Event()
         slot: List[Optional[Dict[str, Any]]] = [None]
+        now = time.monotonic()
         with self._msg_lock:
+            self._prune_expired_pending_locked(now)
+            # Checked again under the lock: once the reader has flushed the table nobody would wake us.
+            if not self._alive or len(self._pending) >= MAX_PENDING_CDP_CALLS:
+                return None
             self._msg_id += 1
             req_id = self._msg_id
-            self._pending[req_id] = (ev, slot)
+            self._pending[req_id] = (ev, slot, now + safe_timeout + 5.0)
         try:
             self._ws.send_text(json.dumps({"id": req_id, "method": method, "params": params or {}}))
         except Exception:
@@ -606,7 +737,7 @@ class CDPTargetSession:
                 self._pending.pop(req_id, None)
             return None
 
-        ev.wait(timeout=timeout)
+        ev.wait(timeout=safe_timeout)
         with self._msg_lock:
             self._pending.pop(req_id, None)
         return slot[0]
@@ -626,11 +757,27 @@ class CDPTargetSession:
 
                 if "id" in msg and isinstance(msg["id"], int):
                     with self._msg_lock:
-                        waiter = self._pending.get(msg["id"])
+                        waiter = self._pending.pop(msg["id"], None)
+                        if len(self._pending) > 32:
+                            self._prune_expired_pending_locked()
                     if waiter is not None:
-                        ev, slot = waiter
+                        ev, slot, _deadline = waiter
                         slot[0] = msg
                         ev.set()
+                    continue
+
+                if msg.get("method") == "Page.frameNavigated":
+                    params = msg.get("params")
+                    frame = params.get("frame") if isinstance(params, dict) else None
+                    if (
+                        isinstance(frame, dict)
+                        and not frame.get("parentId")
+                        and not is_trusted_page_url(frame.get("url"))
+                    ):
+                        # The tab left the App. Dropping the connection also removes our binding and
+                        # new-document script. (No CDP calls here: this thread reads their replies.)
+                        self._revoked = True
+                        break
                     continue
 
                 if (
@@ -639,17 +786,21 @@ class CDPTargetSession:
                     and msg["params"].get("name") == BINDING_NAME
                 ):
                     raw_payload = str(msg["params"].get("payload") or "")
-                    threading.Thread(
-                        target=self._handle_binding_call,
-                        args=(raw_payload,),
-                        daemon=True,
-                    ).start()
+                    if self._binding_sem.acquire(blocking=False):
+                        try:
+                            threading.Thread(
+                                target=self._handle_binding_call_guarded,
+                                args=(raw_payload,),
+                                daemon=True,
+                            ).start()
+                        except Exception:
+                            self._binding_sem.release()
         except Exception:
             pass
         finally:
             self._alive = False
             with self._msg_lock:
-                for ev, _slot in self._pending.values():
+                for ev, _slot, _deadline in self._pending.values():
                     ev.set()
                 self._pending.clear()
             self._ws.close()
@@ -659,9 +810,19 @@ class CDPTargetSession:
                 except Exception:
                     pass
 
+    def _handle_binding_call_guarded(self, raw_payload: str) -> None:
+        try:
+            self._handle_binding_call(raw_payload)
+        finally:
+            self._binding_sem.release()
+
     def _handle_binding_call(self, raw_payload: str) -> None:
+        if not self._verify_page_or_detach():
+            return
         req_id = ""
         try:
+            if len(raw_payload.encode("utf-8", errors="ignore")) > MAX_BINDING_PAYLOAD_BYTES:
+                raise ValueError(f"Binding payload exceeds {MAX_BINDING_PAYLOAD_BYTES} bytes limit")
             parsed = json.loads(raw_payload) if raw_payload else {}
             if not isinstance(parsed, dict):
                 raise ValueError("Binding payload must be a JSON object")
@@ -685,37 +846,49 @@ class CDPTargetSession:
                 "data": {"ok": False, "error": str(exc)},
             }
 
-        if not self._alive:
+        # Checked again: the action may have taken seconds and the reply can hold private data.
+        if not self._alive or not self._verify_page_or_detach():
             return
-        reply_js = json.dumps(reply, ensure_ascii=False)
+        reply_js = (
+            json.dumps(reply, ensure_ascii=False)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
         expr = f"window.__cliSyncBridgeReply && window.__cliSyncBridgeReply({reply_js})"
         self.call("Runtime.evaluate", {"expression": expr, "returnByValue": False}, timeout=3.0)
 
     def close(self, *, cleanup_dom: bool = True) -> None:
-        was_alive = self._alive
-        if was_alive and cleanup_dom:
-            try:
-                if self._eval_script_id:
+        with self._close_lock:
+            was_alive = self._alive
+            eval_script_id = self._eval_script_id
+            if cleanup_dom:
+                self._eval_script_id = None
+            if not was_alive:
+                self._ws.close()
+                return
+            if cleanup_dom:
+                try:
+                    if eval_script_id:
+                        self.call(
+                            "Page.removeScriptToEvaluateOnNewDocument",
+                            {"identifier": eval_script_id},
+                            timeout=1.0,
+                        )
                     self.call(
-                        "Page.removeScriptToEvaluateOnNewDocument",
-                        {"identifier": self._eval_script_id},
+                        "Runtime.evaluate",
+                        {
+                            "expression": "window.__cliSyncModalCleanup && window.__cliSyncModalCleanup()",
+                            "returnByValue": False,
+                        },
                         timeout=1.0,
                     )
-                    self._eval_script_id = None
-                self.call(
-                    "Runtime.evaluate",
-                    {
-                        "expression": "window.__cliSyncModalCleanup && window.__cliSyncModalCleanup()",
-                        "returnByValue": False,
-                    },
-                    timeout=1.0,
-                )
-            except Exception:
-                pass
-        self._alive = False
-        self._ws.close()
-        if self._reader_thread is not None and self._reader_thread is not threading.current_thread():
-            self._reader_thread.join(timeout=1.5)
+                except Exception:
+                    pass
+            self._alive = False
+            self._ws.close()
+            reader = self._reader_thread
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=2.0)
 
 
 class SettingsModalBridge:
@@ -732,7 +905,7 @@ class SettingsModalBridge:
         poll_interval: float = 4.0,
         verify_host: bool = True,
         port_files: Optional[Sequence[Path]] = None,
-        include_fallback_ports: bool = True,
+        include_fallback_ports: bool = False,
     ) -> None:
         self.store = store
         self.ui_dir = ui_dir
@@ -752,6 +925,9 @@ class SettingsModalBridge:
 
     def load_injector_source(self) -> str:
         path = self.ui_dir / "settings_modal_injector.js"
+        st = path.stat()
+        if st.st_size > MAX_INJECTOR_SOURCE_BYTES:
+            raise ValueError(f"Injector source exceeds {MAX_INJECTOR_SOURCE_BYTES} bytes limit")
         raw = path.read_text(encoding="utf-8")
         return raw.replace("__CLI_SYNC_BRIDGE_VERSION__", self.app_version)
 
@@ -764,11 +940,23 @@ class SettingsModalBridge:
         with self._lock:
             self._sessions.pop(target_id, None)
 
+    def _prune_skipped_locked(self, now: float) -> None:
+        expired = [tid for tid, until in self._skipped_until.items() if until <= now]
+        for tid in expired:
+            self._skipped_until.pop(tid, None)
+        if len(self._skipped_until) > MAX_SKIPPED_TARGETS:
+            overflow = len(self._skipped_until) - MAX_SKIPPED_TARGETS
+            oldest = sorted(self._skipped_until.items(), key=lambda kv: kv[1])[:overflow]
+            for tid, _ in oldest:
+                self._skipped_until.pop(tid, None)
+
     def scan_once(self) -> int:
         """Scan loopback CDP endpoints once and attach to any eligible host pages."""
+        if self._stop_event.is_set():
+            return 0
         try:
             injector_src = self.load_injector_source()
-        except OSError:
+        except (OSError, ValueError):
             return 0
 
         try:
@@ -783,6 +971,8 @@ class SettingsModalBridge:
 
         attached_now = 0
         now = time.monotonic()
+        with self._lock:
+            self._prune_skipped_locked(now)
         for host, port in endpoints:
             if self._stop_event.is_set():
                 break
@@ -792,9 +982,15 @@ class SettingsModalBridge:
             for tgt in targets:
                 if self._stop_event.is_set():
                     break
+                tid = str(tgt.get("id") or "")
+                if not is_trusted_page_url(tgt.get("url")):
+                    with self._lock:
+                        moved = self._sessions.pop(tid, None)
+                    if moved is not None:
+                        moved.close(cleanup_dom=False)
+                    continue
                 if not is_candidate_page_target(tgt):
                     continue
-                tid = str(tgt.get("id") or "")
                 ws_url = str(tgt.get("webSocketDebuggerUrl") or "")
                 if not tid or not ws_url:
                     continue
@@ -816,14 +1012,28 @@ class SettingsModalBridge:
                     on_disconnect=self._on_session_disconnect,
                 )
                 ok = session.start()
+                close_after = False
                 with self._lock:
                     if ok:
-                        self._sessions[tid] = session
-                        self._skipped_until.pop(tid, None)
-                        attached_now += 1
+                        if self._stop_event.is_set():
+                            close_after = True
+                        else:
+                            prev = self._sessions.get(tid)
+                            if prev is not None and prev.is_alive:
+                                close_after = True
+                            else:
+                                self._sessions[tid] = session
+                                self._skipped_until.pop(tid, None)
+                                attached_now += 1
                     else:
                         # Non-host page (e.g. unrelated browser tab): cool down for 30s
                         self._skipped_until[tid] = time.monotonic() + 30.0
+                        self._prune_skipped_locked(time.monotonic())
+                if close_after:
+                    try:
+                        session.close(cleanup_dom=True)
+                    except Exception:
+                        pass
         return attached_now
 
     def _run_loop(self) -> None:
@@ -835,26 +1045,28 @@ class SettingsModalBridge:
             self._stop_event.wait(timeout=self.poll_interval)
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(
-            target=self._run_loop,
-            name="cli-sync-settings-modal-bridge",
-            daemon=True,
-        )
-        self._thread.start()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="cli-sync-settings-modal-bridge",
+                daemon=True,
+            )
+            self._thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
+            thread = self._thread
+            self._thread = None
         for s in sessions:
             try:
                 s.close(cleanup_dom=True)
             except Exception:
                 pass
-        if self._thread is not None:
-            self._thread.join(timeout=2.5)
-            self._thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.5)

@@ -25,6 +25,7 @@ import argparse
 import datetime
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -47,6 +48,16 @@ APP_VERSION = "1.2.0"
 LOOPBACK_HOST = "127.0.0.1"
 DEFAULT_STANDALONE_PORT = 8765
 MAX_REQUEST_BODY_BYTES = 256 * 1024  # 256 KiB
+MAX_CONFIG_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB
+MAX_STATUS_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB
+MAX_IMPORT_MAP_BYTES = 32 * 1024 * 1024  # 32 MiB
+MAX_PBTXT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
+MAX_PROJECT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
+MAX_STATIC_ASSET_BYTES = 4 * 1024 * 1024  # 4 MiB
+HTTP_SOCKET_TIMEOUT_SEC = 15.0
+ACTION_QUEUE_DIRNAME = "cli_sync_action_queue"
+MAX_CONCURRENT_HTTP_REQUESTS = 64
+MAX_NESTED_REGEX_REPEAT = 16  # larger (or unlimited) repeat counts must not be nested
 
 VALID_PROJECT_ROUTING = ("match", "standalone", "dedicated", "keep")
 VALID_INTERACTION_MODES = (1, 2)
@@ -147,6 +158,33 @@ def resolve_paths(
     return gemini_dir, gemini_dir / "antigravity"
 
 
+def _read_bytes_bounded(path: Path, *, max_bytes: int) -> bytes:
+    """Read raw file bytes with an explicit upper bound to prevent OOM.
+
+    Retries transient Windows NTFS PermissionError (ERROR_ACCESS_DENIED /
+    ERROR_SHARING_VIOLATION) caused by concurrent atomic os.replace() swaps.
+    """
+    for attempt in range(6):
+        try:
+            with open(path, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                if st.st_size > max_bytes:
+                    raise ValueError(f"{path.name} exceeds {max_bytes} bytes safety limit ({st.st_size} bytes)")
+                raw = fh.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise ValueError(f"{path.name} exceeds {max_bytes} bytes safety limit")
+            return raw
+        except PermissionError:
+            if attempt >= 5:
+                raise
+            time.sleep(0.005 * (2**attempt))
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _read_text_bounded(path: Path, *, max_bytes: int, errors: str = "strict") -> str:
+    return _read_bytes_bounded(path, max_bytes=max_bytes).decode("utf-8", errors=errors)
+
+
 def atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
     """Atomically write UTF-8 JSON without BOM via temp file + fsync + replace."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -163,14 +201,15 @@ def atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         last_err: Optional[OSError] = None
-        for attempt in range(5):
+        for attempt in range(6):
             try:
                 os.replace(str(tmp_path), str(target))
                 last_err = None
                 break
             except PermissionError as exc:
                 last_err = exc
-                time.sleep(0.01 * (2**attempt))
+                if attempt < 5:
+                    time.sleep(0.01 * (2**attempt))
         if last_err is not None:
             raise last_err
     except Exception:
@@ -228,6 +267,40 @@ def _clean_str_list(
     return out
 
 
+def _has_nested_unbounded_repeat(pattern: str) -> bool:
+    """Detect `(a+)+`-style patterns, whose matching time explodes on text that almost matches."""
+    try:
+        from re import _parser as sre_parser  # type: ignore[attr-defined]  # Python 3.11+
+    except ImportError:
+        import sre_parse as sre_parser  # type: ignore[no-redef]
+
+    def _walk(node: Any, inside_repeat: bool) -> bool:
+        if isinstance(node, sre_parser.SubPattern):
+            return any(_walk(item, inside_repeat) for item in node)
+        if not isinstance(node, (tuple, list)):
+            return False
+        if len(node) == 2 and str(node[0]) in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
+            low, high, body = node[1]
+            many = high > MAX_NESTED_REGEX_REPEAT
+            if many and inside_repeat and low != high:
+                return True
+            return _walk(body, inside_repeat or many)
+        return any(_walk(child, inside_repeat) for child in node)
+
+    return _walk(sre_parser.parse(pattern), False)
+
+
+def _check_title_regex(pattern: str) -> Optional[str]:
+    try:
+        re.compile(pattern)
+        nested = _has_nested_unbounded_repeat(pattern)
+    except (re.error, OverflowError, RecursionError) as exc:
+        return f"invalid regex ({exc})"
+    if nested:
+        return "nested unbounded repetition such as (a+)+ is not allowed because it can hang the sync"
+    return None
+
+
 def validate_and_normalize_config(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
     """Validate incoming config payload and merge defaults cleanly.
 
@@ -269,12 +342,10 @@ def validate_and_normalize_config(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
         iv = raw["interval"]
         if isinstance(iv, bool) or not isinstance(iv, (int, float)):
             errors.append("interval must be a number between 0.5 and 3600")
+        elif not 0.5 <= iv <= 3600:  # also refuses NaN, and integers too large for float()
+            errors.append("interval must be between 0.5 and 3600 seconds")
         else:
-            iv_f = float(iv)
-            if iv_f < 0.5 or iv_f > 3600.0:
-                errors.append("interval must be between 0.5 and 3600 seconds")
-            else:
-                base["interval"] = round(iv_f, 2)
+            base["interval"] = round(float(iv), 2)
 
     if "sort_to_bottom_years" in raw:
         yrs = raw["sort_to_bottom_years"]
@@ -379,20 +450,13 @@ def validate_and_normalize_config(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
                     )
 
             if "exclude_title_regex" in filters_raw:
-                def _check_regex(pattern: str) -> Optional[str]:
-                    try:
-                        re.compile(pattern)
-                    except re.error as exc:
-                        return f"invalid regex ({exc})"
-                    return None
-
                 f_out["exclude_title_regex"] = _clean_str_list(
                     filters_raw["exclude_title_regex"],
                     "filters.exclude_title_regex",
                     errors,
                     max_items=50,
                     max_len=256,
-                    item_validator=_check_regex,
+                    item_validator=_check_title_regex,
                 )
 
             if "max_age_days" in filters_raw:
@@ -421,7 +485,7 @@ def load_config_safe(config_path: Path) -> Tuple[Dict[str, Any], bool, Optional[
     if not config_path.exists():
         return default_config(), False, None
     try:
-        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        raw = json.loads(_read_text_bounded(config_path, max_bytes=MAX_CONFIG_FILE_BYTES))
     except Exception as exc:
         return default_config(), True, f"Failed to parse config JSON: {exc}"
     if not isinstance(raw, dict):
@@ -497,8 +561,8 @@ def parse_annotation_pbtxt(path: Path) -> Dict[str, Any]:
     if not path.exists():
         return meta
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        text = _read_text_bounded(path, max_bytes=MAX_PBTXT_FILE_BYTES, errors="replace")
+    except (OSError, ValueError):
         return meta
 
     for m in PBTXT_TOKEN_RE.finditer(text):
@@ -524,6 +588,168 @@ def parse_annotation_pbtxt(path: Path) -> Dict[str, Any]:
     return meta
 
 
+def _get_win32_kernel32():
+    """Return kernel32 handle with explicit 64-bit safe argtypes/restype."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.LockFileEx.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    k32.LockFileEx.restype = wintypes.BOOL
+    k32.UnlockFileEx.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    k32.UnlockFileEx.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
+class CrossProcessFileLock:
+    """Exclusive OS file lock for cross-process coordination on shared JSON files."""
+
+    def __init__(self, lock_path: Path, *, wait_seconds: float = 5.0) -> None:
+        self.lock_path = lock_path
+        self.wait_seconds = max(0.0, float(wait_seconds))
+        self._handle: Any = None
+
+    def _try_acquire(self) -> bool:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            GENERIC_READ = 0x80000000
+            GENERIC_WRITE = 0x40000000
+            FILE_SHARE_READ = 0x00000001
+            FILE_SHARE_WRITE = 0x00000002
+            FILE_SHARE_DELETE = 0x00000004
+            OPEN_ALWAYS = 4
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+            LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+            LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+
+            class OVERLAPPED(ctypes.Structure):
+                _fields_ = [
+                    ("Internal", ctypes.c_void_p),
+                    ("InternalHigh", ctypes.c_void_p),
+                    ("Offset", wintypes.DWORD),
+                    ("OffsetHigh", wintypes.DWORD),
+                    ("hEvent", wintypes.HANDLE),
+                ]
+
+            k32 = _get_win32_kernel32()
+            h = k32.CreateFileW(
+                str(self.lock_path),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_ALWAYS,
+                0,
+                None,
+            )
+            if h == INVALID_HANDLE_VALUE:
+                return False
+            ov = OVERLAPPED()
+            ok = k32.LockFileEx(
+                h,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                ctypes.byref(ov),
+            )
+            if not ok:
+                k32.CloseHandle(h)
+                return False
+            self._handle = (k32, h, ov)
+            return True
+        else:
+            import fcntl
+
+            fh = open(self.lock_path, "a+b")
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fh.close()
+                return False
+            self._handle = fh
+            return True
+
+    def acquire(self) -> bool:
+        if self._try_acquire():
+            return True
+        if self.wait_seconds <= 0:
+            return False
+        deadline = time.monotonic() + self.wait_seconds
+        while time.monotonic() < deadline:
+            time.sleep(min(0.03, max(0.005, deadline - time.monotonic())))
+            if self._try_acquire():
+                return True
+        return False
+
+    def release(self) -> None:
+        if not self._handle:
+            return
+        if os.name == "nt":
+            import ctypes
+
+            k32, h, ov = self._handle
+            try:
+                k32.UnlockFileEx(h, 0, 1, 0, ctypes.byref(ov))
+            except Exception:
+                pass
+            try:
+                k32.CloseHandle(h)
+            except Exception:
+                pass
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                self._handle.close()
+            except Exception:
+                pass
+        self._handle = None
+
+    def __enter__(self) -> "CrossProcessFileLock":
+        if not self.acquire():
+            raise TimeoutError(f"Timed out acquiring file lock: {self.lock_path}")
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.release()
+
+
 def is_pid_alive(pid: Any) -> bool:
     """Check whether a local process with the given PID is currently running."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
@@ -534,8 +760,7 @@ def is_pid_alive(pid: Any) -> bool:
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.OpenProcess.restype = wintypes.HANDLE
+        k32 = _get_win32_kernel32()
         handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
             return False
@@ -585,8 +810,7 @@ def is_lock_held(lock_path: Path) -> bool:
                 ("hEvent", wintypes.HANDLE),
             ]
 
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateFileW.restype = wintypes.HANDLE
+        k32 = _get_win32_kernel32()
         handle = k32.CreateFileW(
             str(lock_path),
             GENERIC_READ | GENERIC_WRITE,
@@ -637,7 +861,7 @@ def load_projects_list(gemini_dir: Path) -> List[Dict[str, Any]]:
         return out
     for p in sorted(projects_dir.glob("*.json")):
         try:
-            obj = json.loads(p.read_text(encoding="utf-8"))
+            obj = json.loads(_read_text_bounded(p, max_bytes=MAX_PROJECT_FILE_BYTES))
         except Exception:
             continue
         if not isinstance(obj, dict):
@@ -672,6 +896,9 @@ class SettingsStore:
         self.config_path = app_data_dir / "cli_sync_config.json"
         self.status_path = app_data_dir / "cli_sync_status.json"
         self.action_request_path = app_data_dir / "cli_sync_action_request.json"
+        self.action_queue_dir = app_data_dir / ACTION_QUEUE_DIRNAME
+        self.config_lock_path = app_data_dir / ".cli_sync_config.json.lock"
+        self.action_lock_path = app_data_dir / ".cli_sync_action_request.lock"
         self.import_map_path = app_data_dir / "cli_import_map.json"
         self.watch_lock_path = app_data_dir / "cli_sync_watch.lock"
         self.sync_script = sync_script or (Path(__file__).resolve().parent / "cli_to_app_sync.py")
@@ -856,13 +1083,15 @@ class SettingsStore:
         if errors:
             return None, errors
         with self._config_lock:
-            atomic_write_json(self.config_path, normalized)
+            with CrossProcessFileLock(self.config_lock_path):
+                atomic_write_json(self.config_path, normalized)
         return normalized, []
 
     def reset_config(self) -> Dict[str, Any]:
         cfg = default_config()
         with self._config_lock:
-            atomic_write_json(self.config_path, cfg)
+            with CrossProcessFileLock(self.config_lock_path):
+                atomic_write_json(self.config_path, cfg)
         return cfg
 
     def read_status(self) -> Dict[str, Any]:
@@ -870,7 +1099,7 @@ class SettingsStore:
         status_exists = self.status_path.exists()
         if status_exists:
             try:
-                loaded = json.loads(self.status_path.read_text(encoding="utf-8"))
+                loaded = json.loads(_read_text_bounded(self.status_path, max_bytes=MAX_STATUS_FILE_BYTES))
                 if isinstance(loaded, dict):
                     status = loaded
             except Exception as exc:
@@ -893,7 +1122,7 @@ class SettingsStore:
         if not self.import_map_path.exists():
             return {}
         try:
-            raw = json.loads(self.import_map_path.read_text(encoding="utf-8"))
+            raw = json.loads(_read_text_bounded(self.import_map_path, max_bytes=MAX_IMPORT_MAP_BYTES))
             if isinstance(raw, dict):
                 return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
         except Exception:
@@ -1215,6 +1444,25 @@ class SettingsStore:
             "completed_at": _utc_now_iso(),
         }
 
+    def _enqueue_action_request(self, req_payload: Dict[str, Any]) -> Path:
+        """Publish one action request for the sync sidecar and return the file that carries it.
+
+        The legacy single-slot file is used whenever it is free, so sidecars that predate the queue
+        directory keep working. Only when another unconsumed request already occupies the slot is a
+        uniquely named per-request file enqueued instead, so concurrent UI instances never overwrite
+        or drop pending actions. Raises TimeoutError when the cross-process action lock stays busy.
+        """
+        with CrossProcessFileLock(self.action_lock_path):
+            if not self.action_request_path.exists():
+                target_req_path = self.action_request_path
+            else:
+                self.action_queue_dir.mkdir(parents=True, exist_ok=True)
+                # Request ids are our own UUIDs; the filter only keeps the file name safe by construction.
+                request_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(req_payload.get("request_id") or uuid.uuid4()))[:64]
+                target_req_path = self.action_queue_dir / f"{time.time_ns():020d}_{request_id}.json"
+            atomic_write_json(target_req_path, req_payload)
+            return target_req_path
+
     def dispatch_action(self, raw: Any) -> Tuple[int, Dict[str, Any]]:
         if not isinstance(raw, dict):
             return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Request body must be a JSON object"}
@@ -1242,9 +1490,18 @@ class SettingsStore:
         }
 
         with self._action_lock:
-            atomic_write_json(self.action_request_path, req_payload)
+            try:
+                target_req_path = self._enqueue_action_request(req_payload)
+            except TimeoutError:
+                return HTTPStatus.SERVICE_UNAVAILABLE, {
+                    "ok": False,
+                    "via": "sidecar",
+                    "request_id": request_id,
+                    "action": action,
+                    "error": "Action queue lock timed out; please retry.",
+                }
 
-            # Phase 1: wait for running sidecar to pick up (consume/delete) or finish the request.
+            # Phase 1: wait for running sidecar to pick up (consume/claim) or finish the request.
             pickup_deadline = time.monotonic() + self.sidecar_wait_seconds
             picked_up = False
             while time.monotonic() < pickup_deadline:
@@ -1257,7 +1514,7 @@ class SettingsStore:
                         "action": action,
                         "result": result,
                     }
-                if not self.action_request_path.exists():
+                if not target_req_path.exists():
                     picked_up = True
                     break
                 time.sleep(0.08)
@@ -1285,8 +1542,55 @@ class SettingsStore:
                     "message": "Action accepted by running sync sidecar and is still processing.",
                 }
 
-            # Not picked up in time: remove stale request if it is still ours.
-            self._remove_if_same_request(request_id)
+            # Not picked up in time: atomically retract only if still our own unconsumed request.
+            try:
+                retracted = self._retract_if_same_request(target_req_path, request_id)
+            except TimeoutError:
+                # The request is still published and may be executed later: running the CLI fallback
+                # now could execute it twice, and claiming "picked up" would be a guess.
+                return HTTPStatus.SERVICE_UNAVAILABLE, {
+                    "ok": False,
+                    "via": "sidecar",
+                    "request_id": request_id,
+                    "action": action,
+                    "error": (
+                        "The action request could not be withdrawn; "
+                        "it may still run once the sync sidecar picks it up."
+                    ),
+                }
+            if not retracted:
+                # Sidecar claimed it right at the deadline boundary: check result once more before fallback.
+                result = self._find_completed_action(request_id)
+                if result is not None:
+                    return HTTPStatus.OK, {
+                        "ok": result.get("status") != "error",
+                        "via": "sidecar",
+                        "request_id": request_id,
+                        "action": action,
+                        "result": result,
+                    }
+                return HTTPStatus.ACCEPTED, {
+                    "ok": True,
+                    "via": "sidecar",
+                    "pending": True,
+                    "request_id": request_id,
+                    "action": action,
+                    "message": "Action was claimed by running sync sidecar at the timeout boundary.",
+                }
+
+            if is_lock_held(self.watch_lock_path):
+                # The daemon is alive, just busy. A child process writing next to it would import the
+                # same conversations a second time, as clones neither import map keeps track of.
+                return HTTPStatus.SERVICE_UNAVAILABLE, {
+                    "ok": False,
+                    "via": "sidecar",
+                    "request_id": request_id,
+                    "action": action,
+                    "error": (
+                        "The sync sidecar is still running and busy, so it did not take the request in time. "
+                        "Nothing was changed; please try again in a moment."
+                    ),
+                }
 
             if self.allow_cli_fallback:
                 fb = self._run_cli_fallback(action, params)
@@ -1307,7 +1611,7 @@ class SettingsStore:
         if not self.status_path.exists():
             return None
         try:
-            data = json.loads(self.status_path.read_text(encoding="utf-8"))
+            data = json.loads(_read_text_bounded(self.status_path, max_bytes=MAX_STATUS_FILE_BYTES))
         except Exception:
             return None
         if not isinstance(data, dict):
@@ -1315,24 +1619,104 @@ class SettingsStore:
         last_action = data.get("last_action")
         if isinstance(last_action, dict) and last_action.get("request_id") == request_id:
             return last_action
+        recent = data.get("recent_actions")
+        if isinstance(recent, list):
+            for entry in reversed(recent):
+                if isinstance(entry, dict) and entry.get("request_id") == request_id:
+                    return entry
         return None
 
-    def _remove_if_same_request(self, request_id: str) -> None:
-        try:
-            if not self.action_request_path.exists():
-                return
-            data = json.loads(self.action_request_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("request_id") == request_id:
-                self.action_request_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+    @staticmethod
+    def _retry_sharing_violation(op: Callable[[], Any]) -> bool:
+        """Run one rename/unlink, riding out transient Windows sharing violations.
+
+        Returns True when it went through and False when the file is already gone. A violation
+        that outlasts the retries is re-raised, because the file is then still in place.
+        """
+        for attempt in range(6):
+            try:
+                op()
+                return True
+            except FileNotFoundError:
+                return False
+            except PermissionError:
+                if attempt >= 5:
+                    raise
+                time.sleep(0.005 * (2**attempt))
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _retract_if_same_request(self, req_path: Path, request_id: str) -> bool:
+        """Atomically retract an unconsumed request via rename+verify (eliminates TOCTOU).
+
+        Returns True when our request was withdrawn before any sidecar could consume it and False
+        when it was no longer there to withdraw (a sidecar claimed it first). Raises TimeoutError
+        when the action lock stays busy or the file cannot be moved, i.e. whenever the request may
+        still be on disk.
+        """
+        with CrossProcessFileLock(self.action_lock_path):
+            claim = req_path.with_name(f".{req_path.name}.retract.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                if req_path.parent == self.action_queue_dir:
+                    # Queue file names are unique per request: nothing else can own this one.
+                    return self._retry_sharing_violation(req_path.unlink)
+                if not self._retry_sharing_violation(lambda: os.replace(str(req_path), str(claim))):
+                    return False
+            except OSError as exc:
+                raise TimeoutError(f"Could not withdraw action request: {exc}") from exc
+
+            try:
+                data = json.loads(_read_text_bounded(claim, max_bytes=MAX_REQUEST_BODY_BYTES))
+            except Exception:
+                data = None
+            if data is None or (isinstance(data, dict) and data.get("request_id") == request_id):
+                # Ours (or unreadable, which no sidecar could have executed either): drop it.
+                try:
+                    claim.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return True
+
+            # The slot holds somebody else's pending request (ours was consumed and the slot reused):
+            # put it back without losing it.
+            try:
+                if not req_path.exists():
+                    os.replace(str(claim), str(req_path))
+                else:
+                    self.action_queue_dir.mkdir(parents=True, exist_ok=True)
+                    fallback_q = self.action_queue_dir / f"{time.time_ns():020d}_{uuid.uuid4().hex[:8]}.json"
+                    os.replace(str(claim), str(fallback_q))
+            except OSError:
+                try:
+                    claim.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return False
+
+
+def _reject_json_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not valid JSON")
+
+
+def _without_non_finite(value: Any) -> Any:
+    """Replace NaN/Infinity (left behind in a status or config file) by None."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _without_non_finite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_without_non_finite(v) for v in value]
+    return value
 
 
 class SettingsUIServer(ThreadingHTTPServer):
-    """Loopback-only HTTP server with explicit security context."""
+    """Loopback-only HTTP server with explicit security context and bounded concurrency."""
 
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR lets a second socket bind a port that is already being served; elsewhere
+    # it only skips the TIME_WAIT delay after a restart.
+    allow_reuse_address = os.name != "nt"
+    allow_reuse_port = False
     daemon_threads = True
+    request_queue_size = 32
 
     def __init__(
         self,
@@ -1354,7 +1738,49 @@ class SettingsUIServer(ThreadingHTTPServer):
         self.auth_token = auth_token
         self.embed_csrf_meta = embed_csrf_meta
         self.sdk_preload_path = sdk_preload_path
+        self._conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_HTTP_REQUESTS)
         super().__init__((host, port), SettingsUIRequestHandler)
+
+    def server_bind(self) -> None:
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if exclusive is not None:
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        super().server_bind()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(timeout=0.5):
+            self._refuse_connection(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:  # no handler thread was started, so nobody else gives the slot back
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+    def _refuse_connection(self, request: Any) -> None:
+        """Answer 503 from the accept loop, without spending a thread on the connection."""
+        body = b'{"ok":false,"error":"Too many connections"}'
+        head = (
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        )
+        try:
+            request.settimeout(0.1)
+            request.sendall(head.encode("ascii") + body)
+            request.shutdown(socket.SHUT_WR)
+            # Closing with unread input resets the connection, and the client may lose the answer.
+            request.recv(65536)
+        except OSError:
+            pass
+        self.shutdown_request(request)
 
     @property
     def bound_port(self) -> int:
@@ -1366,6 +1792,7 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
 
     server: SettingsUIServer  # type: ignore[assignment]
     protocol_version = "HTTP/1.1"
+    timeout = HTTP_SOCKET_TIMEOUT_SEC
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         # Keep stdout/stderr quiet during normal polling to minimize log disk writes.
@@ -1405,7 +1832,8 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
         provided = self._extract_token(parsed_url)
         if not provided:
             return False
-        return hmac.compare_digest(provided, expected)
+        # As bytes: compare_digest() raises TypeError for non-ASCII str.
+        return hmac.compare_digest(provided.encode("utf-8", "replace"), expected.encode("utf-8", "replace"))
 
     def _check_host_and_origin(
         self, parsed_url: urllib.parse.ParseResult, *, is_mutation: bool
@@ -1452,12 +1880,16 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", cache_control)
         if is_html:
-            self.send_header(
-                "Content-Security-Policy",
+            csp = (
                 "default-src 'self'; script-src 'self'; style-src 'self'; "
                 "img-src 'self' data:; font-src 'self' data:; connect-src 'self'; "
-                "object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'",
+                "object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
             )
+            if self.server.mode != "sidecar":
+                # The standalone page carries the mutation token; only the App embeds the sidecar page.
+                csp += "; frame-ancestors 'none'"
+                self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", csp)
 
     def _send_bytes(
         self,
@@ -1501,7 +1933,12 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
                 pass
 
     def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        try:
+            text = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        except ValueError:
+            # JSON.parse() rejects NaN/Infinity, which would leave the UI unable to load anything.
+            text = json.dumps(_without_non_finite(payload), ensure_ascii=False)
+        data = text.encode("utf-8")
         self._send_bytes(
             status,
             data,
@@ -1510,22 +1947,41 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _read_json_body(self) -> Tuple[Optional[Any], Optional[Tuple[int, str]]]:
-        raw_len = self.headers.get("Content-Length")
+        transfer_enc = (self.headers.get("Transfer-Encoding") or "").strip()
+        if transfer_enc:
+            return None, (HTTPStatus.LENGTH_REQUIRED, "Transfer-Encoding is not supported; provide Content-Length")
+
+        cl_values = self.headers.get_all("Content-Length") or []
+        if len(cl_values) > 1:
+            return None, (HTTPStatus.BAD_REQUEST, "Duplicate Content-Length headers")
+        raw_len = cl_values[0].strip() if cl_values else None
         if raw_len is None:
             return {}, None
-        try:
-            length = int(raw_len)
-        except ValueError:
+        if not raw_len.isascii() or not raw_len.isdigit():
             return None, (HTTPStatus.BAD_REQUEST, "Invalid Content-Length header")
-        if length < 0:
-            return None, (HTTPStatus.BAD_REQUEST, "Invalid Content-Length header")
-        if length > MAX_REQUEST_BODY_BYTES:
+        # Compare digit counts first: int() refuses very long digit strings (ValueError since 3.11).
+        if len(raw_len) > 12 or int(raw_len) > MAX_REQUEST_BODY_BYTES:
             return None, (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body exceeds 256 KiB limit")
+        length = int(raw_len)
         if length == 0:
             return {}, None
-        body = self.rfile.read(length)
+
+        chunks: List[bytes] = []
+        remaining = length
+        while remaining > 0:
+            try:
+                chunk = self.rfile.read(min(65536, remaining))
+            except socket.timeout:
+                return None, (HTTPStatus.REQUEST_TIMEOUT, "Timed out reading request body")
+            except OSError as exc:
+                return None, (HTTPStatus.BAD_REQUEST, f"Failed reading request body: {exc}")
+            if not chunk:
+                return None, (HTTPStatus.BAD_REQUEST, "Incomplete request body")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        body = b"".join(chunks)
         try:
-            return json.loads(body.decode("utf-8")), None
+            return json.loads(body.decode("utf-8"), parse_constant=_reject_json_constant), None
         except Exception as exc:
             return None, (HTTPStatus.BAD_REQUEST, f"Invalid JSON body: {exc}")
 
@@ -1534,7 +1990,11 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
         if not index_path.exists():
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "UI index.html not found"})
             return
-        html = index_path.read_text(encoding="utf-8")
+        try:
+            html = _read_text_bounded(index_path, max_bytes=MAX_STATIC_ASSET_BYTES)
+        except (OSError, ValueError):
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Failed to read index.html"})
+            return
         meta_token = self.server.auth_token if self.server.embed_csrf_meta else ""
         html = html.replace("__SIDECAR_CSRF_TOKEN__", meta_token)
         self._send_bytes(
@@ -1554,7 +2014,7 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
             and self.server.sdk_preload_path.exists()
         ):
             try:
-                body = self.server.sdk_preload_path.read_bytes()
+                body = _read_bytes_bounded(self.server.sdk_preload_path, max_bytes=MAX_STATIC_ASSET_BYTES)
                 self._send_bytes(
                     HTTPStatus.OK,
                     body,
@@ -1562,7 +2022,7 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
                     cache_control="no-store",
                 )
                 return
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
         fallback = self.server.ui_dir / "preload_fallback.js"
@@ -1573,9 +2033,14 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
                 content_type="application/javascript; charset=utf-8",
             )
             return
+        try:
+            fb_bytes = _read_bytes_bounded(fallback, max_bytes=MAX_STATIC_ASSET_BYTES)
+        except (OSError, ValueError):
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Failed to read preload asset"})
+            return
         self._send_bytes(
             HTTPStatus.OK,
-            fallback.read_bytes(),
+            fb_bytes,
             content_type="application/javascript; charset=utf-8",
             cache_control="no-store",
         )
@@ -1585,9 +2050,14 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
         if not file_path.exists():
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Asset not found"})
             return
+        try:
+            asset_bytes = _read_bytes_bounded(file_path, max_bytes=MAX_STATIC_ASSET_BYTES)
+        except (OSError, ValueError):
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Failed to read static asset"})
+            return
         self._send_bytes(
             HTTPStatus.OK,
-            file_path.read_bytes(),
+            asset_bytes,
             content_type=content_type,
             cache_control="no-store",
         )
@@ -1683,7 +2153,11 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
             if body_err is not None:
                 self._send_json(body_err[0], {"ok": False, "error": body_err[1]})
                 return
-            saved, errors = self.server.store.save_config(body)
+            try:
+                saved, errors = self.server.store.save_config(body)
+            except TimeoutError as exc:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
+                return
             if errors or saved is None:
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
@@ -1697,7 +2171,17 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/config/reset" and self.command == "POST":
-            cfg = self.server.store.reset_config()
+            # The body carries nothing we need, but it must be consumed (and be well-formed): left
+            # unread it would be parsed as the start of the next request on a keep-alive connection.
+            _, body_err = self._read_json_body()
+            if body_err is not None:
+                self._send_json(body_err[0], {"ok": False, "error": body_err[1]})
+                return
+            try:
+                cfg = self.server.store.reset_config()
+            except TimeoutError as exc:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
+                return
             self._send_json(
                 HTTPStatus.OK,
                 {"ok": True, "config": cfg, "saved_at": _utc_now_iso()},
@@ -1709,7 +2193,11 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
             if body_err is not None:
                 self._send_json(body_err[0], {"ok": False, "error": body_err[1]})
                 return
-            status_code, resp = self.server.store.dispatch_action(body)
+            try:
+                status_code, resp = self.server.store.dispatch_action(body)
+            except TimeoutError as exc:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
+                return
             self._send_json(status_code, resp)
             return
 
@@ -1865,7 +2353,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    server = create_server(gemini_dir=args.gemini_dir, port=args.port)
+    try:
+        server = create_server(gemini_dir=args.gemini_dir, port=args.port)
+    except OSError as exc:
+        wanted = args.port if args.port is not None else os.environ.get("ANTIGRAVITY_SIDECAR_WEB_PORT", "").strip()
+        print(
+            f"[settings-ui] Cannot listen on {LOOPBACK_HOST}:{wanted or DEFAULT_STANDALONE_PORT}: {exc}. "
+            "Is another Settings UI already running?",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
     url = f"http://{LOOPBACK_HOST}:{server.bound_port}/"
 
     def _shutdown_handler(signum: int, _frame: Any) -> None:
