@@ -64,6 +64,8 @@ from decode_proto_wire import (
 CONFIG_SCHEMA_VERSION = 1
 CONFIG_FILENAME = "cli_sync_config.json"
 ACTION_REQUEST_FILENAME = "cli_sync_action_request.json"
+ACTION_QUEUE_DIRNAME = "cli_sync_action_queue"  # one file per request while the file above is taken
+MAX_RECENT_ACTIONS = 32
 STATUS_FILENAME = "cli_sync_status.json"
 IMPORT_MAP_FILENAME = "cli_import_map.json"
 WATCH_LOCK_FILENAME = "cli_sync_watch.lock"
@@ -3641,8 +3643,28 @@ class StatusReporter:
             pass
 
 
+def _pending_action_requests(req_path: Path) -> List[Path]:
+    """Return the waiting request files, oldest first. Queue names start with a fixed-width time."""
+    queue_dir = req_path.parent / ACTION_QUEUE_DIRNAME
+    try:
+        queued = sorted(n for n in os.listdir(queue_dir) if n.endswith(".json") and not n.startswith("."))
+    except OSError:
+        queued = []
+    first = [req_path] if req_path.exists() else []
+    return first + [queue_dir / name for name in queued]
+
+
 def consume_action_request(req_path: Path) -> Optional[Tuple[Optional[Dict[str, Any]], Optional[str]]]:
-    """Take the pending action request, if any, and return `(request, error)`.
+    """Take the oldest pending action request, if any, and return `(request, error)`."""
+    for path in _pending_action_requests(req_path):
+        taken = _take_action_request(path)
+        if taken is not None:
+            return taken
+    return None
+
+
+def _take_action_request(req_path: Path) -> Optional[Tuple[Optional[Dict[str, Any]], Optional[str]]]:
+    """Read and remove one request file; None if it is gone or cannot be claimed right now.
 
     The file is claimed by renaming it, so it runs at most once and a request written meanwhile
     is not deleted unread. Whatever is wrong with it becomes an error, never an exception: it
@@ -4134,6 +4156,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "last_sync_at": None,
             "last_sync_stats": None,
             "last_action": None,
+            "recent_actions": [],
             "sync_error": None,
         }
         reporter.write(status_state, force=True)
@@ -4172,22 +4195,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _note_sync_error(err)
             return None, err
 
-        def _process_queued_action(cur_cfg: Dict[str, Any]) -> bool:
-            """Process pending action request if present. Returns True if sync_now requested."""
+        def _record_action(entry: Dict[str, Any]) -> None:
+            """Publish a result. The list keeps it findable after a later action has finished."""
+            entry["completed_at"] = _now_utc_iso()
+            status_state["last_action"] = entry
+            status_state["recent_actions"] = (status_state["recent_actions"] + [entry])[-MAX_RECENT_ACTIONS:]
+            reporter.write(status_state, force=True)
+
+        def _process_queued_action(cur_cfg: Dict[str, Any]) -> Optional[bool]:
+            """Run one pending action request. Returns None without one, else whether it was sync_now."""
             consumed = consume_action_request(action_req_path)
             if consumed is None:
-                return False
+                return None
             req_obj, req_err = consumed
             if req_err or req_obj is None:
-                status_state["last_action"] = {
+                _record_action({
                     "request_id": "",
                     "action": "invalid",
                     "status": "error",
                     "message": req_err or "Invalid request",
                     "stats": {},
-                    "completed_at": _now_utc_iso(),
-                }
-                reporter.write(status_state, force=True)
+                })
                 return False
 
             req_id = str(req_obj.get("request_id") or "")
@@ -4212,19 +4240,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     ignore_disabled=bool(act_params.get("force", True)),
                 )
                 if sync_stats is None:
-                    status_state["last_action"] = {
+                    _record_action({
                         "request_id": req_id,
                         "action": act,
                         "status": "error",
                         "message": sync_err or "Sync failed",
                         "stats": {},
-                        "completed_at": _now_utc_iso(),
-                    }
-                    reporter.write(status_state, force=True)
+                    })
                     return True
                 status_state["last_sync_at"] = _now_utc_iso()
                 status_state["last_sync_stats"] = sync_stats
-                status_state["last_action"] = {
+                _record_action({
                     "request_id": req_id,
                     "action": act,
                     "status": "ok" if sync_stats["errors"] == 0 else "error",
@@ -4233,9 +4259,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         f"updated={sync_stats['updated']}, errors={sync_stats['errors']}"
                     ),
                     "stats": sync_stats,
-                    "completed_at": _now_utc_iso(),
-                }
-                reporter.write(status_state, force=True)
+                })
                 return True
 
             try:
@@ -4248,15 +4272,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             except Exception as exc:  # a bad request must not take the daemon down
                 res = {"status": "error", "message": f"Unexpected {type(exc).__name__}: {exc}", "stats": {}}
                 print(f"[ERROR] Action '{act}' failed: {res['message']}", flush=True)
-            status_state["last_action"] = {
+            _record_action({
                 "request_id": req_id,
                 "action": act,
                 "status": res["status"],
                 "message": res["message"],
                 "stats": res["stats"],
-                "completed_at": _now_utc_iso(),
-            }
-            reporter.write(status_state, force=True)
+            })
             return False
 
         try:
@@ -4270,6 +4292,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     reporter.write(status_state)
 
                 handled_sync_now = _process_queued_action(eff_cfg)
+                # More may be waiting. After a tick without a request, look again only after a pause:
+                # a file that cannot be claimed must not turn this into a busy loop.
+                look_for_requests = handled_sync_now is not None
                 pass_ok = True
 
                 if not handled_sync_now:
@@ -4302,9 +4327,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 # Responsive 0.5s slices: wake immediately on config edits or UI batch action requests
                 deadline = time.monotonic() + max(0.5, float(eff_cfg["interval"]))
                 while not stop_flag and time.monotonic() < deadline:
-                    if action_req_path.exists() or loader.has_stat_changed():
+                    if loader.has_stat_changed() or (look_for_requests and _pending_action_requests(action_req_path)):
                         break
                     time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
+                    look_for_requests = True
         finally:
             status_state["watching"] = False
             reporter.write(status_state, force=True)
