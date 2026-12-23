@@ -179,29 +179,45 @@ def _read_text_prefix(path: Path, *, max_bytes: int) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def _atomic_write_text(path: Path, text: str, *, durable: bool = True) -> None:
+    """Atomically replace `path` with UTF-8 `text` (LF newlines, no BOM).
+
+    The text goes to a uniquely named sibling temp file, so concurrent writers (threads share a
+    pid) never touch each other's file; it is fsync'ed before the swap so a power loss cannot
+    leave a truncated file behind the new name. `durable=False` skips the fsync for files that
+    are cheap to regenerate (the status heartbeat). The temp file is removed on any failure.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    last_err: Optional[OSError] = None
-    for attempt in range(5):
-        try:
-            tmp.replace(path)
-            return
-        except PermissionError as exc:
-            last_err = exc
-            time.sleep(0.01 * (2**attempt))
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp")
+    # O_EXCL + default mode keeps the permissions an ordinary open() would give (umask applies).
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
     try:
-        if tmp.exists():
-            tmp.unlink()
-    except OSError:
-        pass
-    if last_err is not None:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            if durable:
+                fh.flush()
+                os.fsync(fh.fileno())
+        last_err: Optional[OSError] = None
+        for attempt in range(6):
+            try:
+                os.replace(str(tmp), str(path))
+                return
+            except PermissionError as exc:
+                # Windows: the destination is briefly open in another process (reader / AV scan).
+                last_err = exc
+                time.sleep(0.01 * (2**attempt))
+        assert last_err is not None
         raise last_err
+    except BaseException:
+        try:
+            os.unlink(str(tmp))
+        except OSError:
+            pass
+        raise
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
-    _atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+def _atomic_write_json(path: Path, data: Any, *, durable: bool = True) -> None:
+    _atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", durable=durable)
 
 
 def default_config() -> Dict[str, Any]:
@@ -2951,7 +2967,8 @@ class StatusReporter:
         full = dict(payload)
         full["updated_at"] = _now_utc_iso()
         try:
-            _atomic_write_json(self.status_path, full)
+            # Heartbeat only: regenerated on the next change, so skip the fsync.
+            _atomic_write_json(self.status_path, full, durable=False)
             self._last_fingerprint = fp
         except OSError:
             pass

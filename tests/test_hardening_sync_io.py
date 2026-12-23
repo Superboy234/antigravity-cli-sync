@@ -289,6 +289,131 @@ class PbtxtReadFailureTest(_TempDirCase):
         self.assertTrue(meta.get("pinned"))
 
 
+class AtomicWriteTest(_TempDirCase):
+    def _temp_leftovers(self) -> List[str]:
+        return sorted(q.name for q in self.root.iterdir() if q.name.endswith(".tmp"))
+
+    def test_writes_lf_only_utf8_without_bom(self) -> None:
+        path = self.root / "out.json"
+        sync_mod._atomic_write_text(path, "第一行\n第二行\n")
+        self.assertEqual(path.read_bytes(), "第一行\n第二行\n".encode("utf-8"))
+        sync_mod._atomic_write_json(path, {"k": "值", "n": [1, 2]})
+        raw = path.read_bytes()
+        self.assertNotIn(b"\r", raw)
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertEqual(json.loads(raw.decode("utf-8")), {"k": "值", "n": [1, 2]})
+        self.assertEqual(self._temp_leftovers(), [])
+
+    def test_patched_pbtxt_is_written_with_lf_only(self) -> None:
+        path = self.root / "ann.pbtxt"
+        path.write_bytes(b'title:"T"\r\npinned:true\r\n')
+        sync_mod.patch_pbtxt_file(path, archived=True)
+        self.assertEqual(path.read_bytes(), b'title:"T"\npinned:true\narchived:true\n')
+
+    def test_concurrent_writers_in_one_process_do_not_collide(self) -> None:
+        """Threads share a pid; a pid-only temp name let one writer rename away another's file."""
+        path = self.root / "shared.json"
+        payloads = [json.dumps({"writer": w, "pad": "x" * 2000}) for w in range(6)]
+        errors: List[BaseException] = []
+        start = threading.Barrier(len(payloads))
+
+        def worker(text: str) -> None:
+            try:
+                start.wait(timeout=10)
+                for _ in range(25):
+                    try:
+                        sync_mod._atomic_write_text(path, text)
+                    except PermissionError:
+                        # Windows may still refuse a replace under extreme contention; that is a
+                        # clean, reported failure and not what this test is about.
+                        pass
+            except BaseException as exc:  # noqa: BLE001 - surfaced through the assertion below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in payloads]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+        self.assertEqual(errors, [])
+        self.assertIn(path.read_text(encoding="utf-8"), payloads)
+        self.assertEqual(self._temp_leftovers(), [])
+
+    def test_durable_flag_controls_fsync(self) -> None:
+        path = self.root / "f.txt"
+        real_fsync = os.fsync
+        calls: List[int] = []
+
+        def counting_fsync(fd: int) -> None:
+            calls.append(fd)
+            real_fsync(fd)
+
+        with mock.patch.object(sync_mod.os, "fsync", counting_fsync):
+            sync_mod._atomic_write_text(path, "durable")
+            self.assertEqual(len(calls), 1)
+            sync_mod._atomic_write_text(path, "fast", durable=False)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(path.read_text(encoding="utf-8"), "fast")
+
+            sync_mod.save_import_map(self.root / sync_mod.IMPORT_MAP_FILENAME, {"a": {"app_uuid": "b"}})
+            self.assertEqual(len(calls), 2)
+            reporter = sync_mod.StatusReporter(self.root / sync_mod.STATUS_FILENAME)
+            reporter.write({"watching": True}, force=True)
+            self.assertEqual(len(calls), 2)
+
+    def test_failed_replace_keeps_old_content_and_removes_temp(self) -> None:
+        path = self.root / "keep.txt"
+        path.write_text("old", encoding="utf-8")
+        with mock.patch.object(sync_mod.os, "replace", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                sync_mod._atomic_write_text(path, "new")
+        self.assertEqual(path.read_text(encoding="utf-8"), "old")
+        self.assertEqual(self._temp_leftovers(), [])
+
+        attempts: List[int] = []
+
+        def always_denied(_src: Any, _dst: Any) -> None:
+            attempts.append(1)
+            raise PermissionError(13, "sharing violation")
+
+        with mock.patch.object(sync_mod.os, "replace", always_denied), mock.patch.object(
+            sync_mod.time, "sleep", lambda _s: None
+        ):
+            with self.assertRaises(PermissionError):
+                sync_mod._atomic_write_text(path, "new")
+        self.assertGreaterEqual(len(attempts), 5)
+        self.assertEqual(path.read_text(encoding="utf-8"), "old")
+        self.assertEqual(self._temp_leftovers(), [])
+
+    def test_transient_replace_denial_is_retried(self) -> None:
+        path = self.root / "retry.txt"
+        real_replace = os.replace
+        state = {"n": 0}
+
+        def flaky(src: Any, dst: Any) -> None:
+            state["n"] += 1
+            if state["n"] <= 2:
+                raise PermissionError(13, "sharing violation")
+            real_replace(src, dst)
+
+        with mock.patch.object(sync_mod.os, "replace", flaky), mock.patch.object(
+            sync_mod.time, "sleep", lambda _s: None
+        ):
+            sync_mod._atomic_write_text(path, "ok")
+        self.assertEqual(path.read_text(encoding="utf-8"), "ok")
+        self.assertEqual(self._temp_leftovers(), [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits only")
+    def test_new_file_keeps_umask_default_permissions(self) -> None:
+        path = self.root / "perm.txt"
+        old_umask = os.umask(0o022)
+        try:
+            sync_mod._atomic_write_text(path, "x")
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+
+
 class _BigBodyLS:
     def __init__(self, body_bytes: int) -> None:
         self.body_bytes = body_bytes
