@@ -12,6 +12,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 MIN_TIMESTAMP_EPOCH = 946_684_800  # 2000-01-01T00:00:00Z
+MAX_VARINT_SHIFT = 63  # a protobuf varint carries at most 64 bits (10 bytes)
+MAX_FIELD_NUMBER = 0x1FFFFFFF  # 2**29 - 1, the largest field number protobuf allows
+DEFAULT_MAX_WIRE_FIELDS = 200_000
+MAX_DECODE_DEPTH = 32
+DEFAULT_MAX_DECODE_NODES = 100_000
+MAX_CLI_FILE_BYTES = 128 * 1024 * 1024  # 128 MiB
 
 
 def read_varint(buf: bytes, pos: int) -> Tuple[int, int]:
@@ -21,11 +27,14 @@ def read_varint(buf: bytes, pos: int) -> Tuple[int, int]:
     while pos < n:
         b = buf[pos]
         pos += 1
+        if shift == MAX_VARINT_SHIFT and b > 1:
+            # The 10th byte may only contribute bit 63; anything else overflows 64 bits.
+            raise ValueError(f"varint overflow (>64-bit) at offset {pos}")
         result |= (b & 0x7F) << shift
         if not (b & 0x80):
             return result, pos
         shift += 7
-        if shift > 70:
+        if shift > MAX_VARINT_SHIFT:
             raise ValueError(f"varint too long at offset {pos}")
     raise ValueError("truncated varint")
 
@@ -45,35 +54,44 @@ def encode_varint(value: int) -> bytes:
     return bytes(out)
 
 
-def parse_wire_fields(buf: bytes) -> List[Tuple[int, int, Any]]:
-    """Return list of (field_number, wire_type, raw_value)."""
+def parse_wire_fields(
+    buf: bytes, *, max_fields: Optional[int] = DEFAULT_MAX_WIRE_FIELDS
+) -> List[Tuple[int, int, Any]]:
+    """Return list of (field_number, wire_type, raw_value).
+
+    `max_fields` bounds the number of entries decoded from one message so a corrupt blob
+    (e.g. megabytes of two-byte fields) cannot balloon into gigabytes of Python tuples;
+    pass None to disable the bound.
+    """
     fields: List[Tuple[int, int, Any]] = []
     pos = 0
     n = len(buf)
     while pos < n:
+        if max_fields is not None and len(fields) >= max_fields:
+            raise ValueError(f"wire field count exceeded safety limit ({max_fields})")
         tag, pos = read_varint(buf, pos)
         field_num = tag >> 3
         wire_type = tag & 0x07
-        if field_num == 0:
-            raise ValueError(f"invalid field number 0 at offset {pos}")
+        if field_num <= 0 or field_num > MAX_FIELD_NUMBER:
+            raise ValueError(f"invalid field number {field_num} at offset {pos}")
         if wire_type == 0:  # varint
             val, pos = read_varint(buf, pos)
             fields.append((field_num, wire_type, val))
         elif wire_type == 1:  # 64-bit
-            if pos + 8 > n:
+            if n - pos < 8:
                 raise ValueError("truncated 64-bit field")
             val = buf[pos : pos + 8]
             pos += 8
             fields.append((field_num, wire_type, val))
         elif wire_type == 2:  # length-delimited
             length, pos = read_varint(buf, pos)
-            if pos + length > n:
+            if length < 0 or length > n - pos:
                 raise ValueError("truncated length-delimited field")
             val = buf[pos : pos + length]
             pos += length
             fields.append((field_num, wire_type, val))
         elif wire_type == 5:  # 32-bit
-            if pos + 4 > n:
+            if n - pos < 4:
                 raise ValueError("truncated 32-bit field")
             val = buf[pos : pos + 4]
             pos += 4
@@ -287,11 +305,27 @@ def _is_printable_utf8(raw: bytes) -> Optional[str]:
 
 
 def decode_tree(
-    buf: bytes, *, depth: int = 0, max_depth: int = 4, max_str_len: int = 160
+    buf: bytes,
+    *,
+    depth: int = 0,
+    max_depth: int = 4,
+    max_str_len: int = 160,
+    max_nodes: int = DEFAULT_MAX_DECODE_NODES,
+    _budget: Optional[List[int]] = None,
 ) -> List[Dict[str, Any]]:
-    """Decode protobuf wire bytes into a JSON-friendly structured representation."""
+    """Decode protobuf wire bytes into a JSON-friendly structured representation.
+
+    Recursion is clamped to MAX_DECODE_DEPTH regardless of `max_depth`, and at most `max_nodes`
+    entries are emitted across the whole tree (a trailing `{"truncated": True}` marks the cut).
+    """
+    effective_max_depth = min(max(0, int(max_depth)), MAX_DECODE_DEPTH)
+    budget = _budget if _budget is not None else [max(1, int(max_nodes))]
     items: List[Dict[str, Any]] = []
     for fn, wt, val in parse_wire_fields(buf):
+        if budget[0] <= 0:
+            items.append({"truncated": True, "reason": "max_nodes_exceeded"})
+            break
+        budget[0] -= 1
         entry: Dict[str, Any] = {"field": fn, "wire": wt}
         if wt == 0:
             entry["varint"] = val
@@ -308,17 +342,20 @@ def decode_tree(
             else:
                 text = _is_printable_utf8(val)
                 parsed_sub = None
-                if depth < max_depth and len(val) >= 2 and text is None:
+                can_descend = depth < effective_max_depth and budget[0] > 0 and len(val) >= 2
+                if can_descend and text is None:
                     try:
                         parsed_sub = decode_tree(
                             val,
                             depth=depth + 1,
-                            max_depth=max_depth,
+                            max_depth=effective_max_depth,
                             max_str_len=max_str_len,
+                            max_nodes=max_nodes,
+                            _budget=budget,
                         )
                     except ValueError:
                         parsed_sub = None
-                elif depth < max_depth and len(val) >= 2 and text is not None:
+                elif can_descend and text is not None:
                     # Heuristic: embedded message bytes may coincidentally be valid ASCII
                     # if short; prefer string when clearly URL/UUID/prose.
                     if any(ch in text for ch in (" ", "/", ":", "-", "\n")):
@@ -330,8 +367,10 @@ def decode_tree(
                                 parsed_sub = decode_tree(
                                     val,
                                     depth=depth + 1,
-                                    max_depth=max_depth,
+                                    max_depth=effective_max_depth,
                                     max_str_len=max_str_len,
+                                    max_nodes=max_nodes,
+                                    _budget=budget,
                                 )
                         except ValueError:
                             parsed_sub = None
@@ -368,6 +407,13 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=20, help="Max top-level entries to display")
     args = parser.parse_args()
 
+    size = args.path.stat().st_size
+    if size > MAX_CLI_FILE_BYTES:
+        print(
+            f"Error: file exceeds {MAX_CLI_FILE_BYTES // (1024 * 1024)} MiB safety limit ({size} bytes)",
+            file=sys.stderr,
+        )
+        return 1
     data = args.path.read_bytes()
     fields = parse_wire_fields(data)
     counts: Dict[int, int] = {}
@@ -375,9 +421,10 @@ def main() -> int:
         counts[fn] = counts.get(fn, 0) + 1
     print(f"File: {args.path} ({len(data)} bytes)")
     print(f"Top-level field counts: {counts}")
+    safe_limit = max(0, min(int(args.limit), DEFAULT_MAX_WIRE_FIELDS))
     preview = decode_tree(
-        encode_wire_fields(fields[: args.limit]),
-        max_depth=args.max_depth,
+        encode_wire_fields(fields[:safe_limit]),
+        max_depth=min(max(0, int(args.max_depth)), MAX_DECODE_DEPTH),
     )
     print(json.dumps(preview, ensure_ascii=False, indent=2))
     return 0
