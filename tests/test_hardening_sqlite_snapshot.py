@@ -209,6 +209,11 @@ class StableCopyTest(_Case):
             with self.assertRaises(sqlite3.OperationalError):
                 sync_mod._copy_sqlite_stable(src, dst)
             self.assertFalse(dst.exists(), "a torn copy must not be left for the caller to open")
+
+        ticks = iter(range(1000))
+        with mock.patch.object(
+            sync_mod, "_sqlite_source_signature", lambda _p: ((next(ticks), 1), None, None)
+        ), mock.patch.object(sync_mod.time, "sleep", lambda _s: None):
             self.assertIsNone(sync_mod.count_steps_readonly(src))
 
     def test_stale_destination_sidecars_are_not_reused(self) -> None:

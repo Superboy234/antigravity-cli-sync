@@ -51,7 +51,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar
 
 from decode_proto_wire import (
     MIN_TIMESTAMP_EPOCH,
@@ -1101,23 +1101,28 @@ def load_cli_previews(cli_summary_db: Path) -> Dict[str, Tuple[str, str]]:
     if not cli_summary_db.exists():
         return res
     try:
-        with _snapshot_dir("agy_sync_sum_") as tmp:
-            snap = Path(tmp) / "summary.db"
-            sqlite_safe_backup(cli_summary_db, snap)
-            con = sqlite3.connect(str(snap))
-            try:
-                con.execute("PRAGMA query_only = ON")
-                for cid, title, preview in con.execute(
-                    "SELECT conversation_id, SUBSTR(COALESCE(title, ''), 1, ?), "
-                    "SUBSTR(COALESCE(preview, ''), 1, ?) FROM conversation_summaries",
-                    (MAX_PREVIEW_CHARS, MAX_PREVIEW_CHARS),
-                ):
-                    res[cid] = (title, preview)
-            finally:
-                con.close()
+        rows = _query_sqlite(
+            cli_summary_db,
+            lambda con: con.execute(
+                "SELECT conversation_id, SUBSTR(COALESCE(title, ''), 1, ?), "
+                "SUBSTR(COALESCE(preview, ''), 1, ?) FROM conversation_summaries",
+                (MAX_PREVIEW_CHARS, MAX_PREVIEW_CHARS),
+            ).fetchall(),
+            prefix="agy_sync_sum_",
+            snapshot=sqlite_safe_backup,
+        )
     except Exception:
-        pass
+        return res
+    for cid, title, preview in rows:
+        res[cid] = (title, preview)
     return res
+
+
+def _is_permanent_sqlite_error(exc: BaseException) -> bool:
+    """True for damage that only a changed file can cure (not for locks or busy files)."""
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    return not isinstance(exc, sqlite3.OperationalError) or "no such" in str(exc)
 
 
 def escape_pbtxt_string(s: str) -> str:
@@ -1428,7 +1433,7 @@ def patch_pbtxt_file(
     _atomic_write_text(pbtxt_path, content)
 
 
-def _sqlite_ro_uri(db_path: Path) -> str:
+def _sqlite_ro_uri(db_path: Path, *, immutable: bool = False) -> str:
     """Build a percent-encoded read-only SQLite `file:` URI for `db_path`.
 
     A raw path breaks as soon as it contains `#`, `?` or `%` (fragment / query / escape). The
@@ -1440,7 +1445,7 @@ def _sqlite_ro_uri(db_path: Path) -> str:
         encoded = "//" + encoded  # UNC: file:////server/share/... (empty authority)
     elif not encoded.startswith("/"):
         encoded = "/" + encoded  # drive letter: file:/C:/...
-    return f"file:{encoded}?mode=ro"
+    return f"file:{encoded}?mode=ro" + ("&immutable=1" if immutable else "")
 
 
 def _sqlite_source_signature(db_path: Path) -> Tuple[Optional[Tuple[int, int]], ...]:
@@ -1499,6 +1504,50 @@ def _copy_sqlite_stable(src_db: Path, dst_db: Path, *, attempts: int = 3) -> Non
     raise sqlite3.OperationalError(f"{src_db.name} kept changing while it was being copied")
 
 
+_T = TypeVar("_T")
+
+
+def _is_sqlite_idle(sig: Tuple[Optional[Tuple[int, int]], ...]) -> bool:
+    """True when the main file alone is the whole database (no WAL content, no journal)."""
+    return sig[0] is not None and sig[2] is None and (sig[1] is None or sig[1][1] == 0)
+
+
+def _query_sqlite(
+    db_path: Path,
+    query: Callable[[sqlite3.Connection], _T],
+    *,
+    prefix: str,
+    snapshot: Callable[[Path, Path], None] = _copy_sqlite_stable,
+) -> _T:
+    """Run read-only queries on a consistent view of `db_path` without touching its directory.
+
+    An idle database is read in place with `immutable=1`: no locks, no `-wal` / `-shm`, and only
+    the pages the query needs. The result counts only if the file did not change meanwhile.
+    Anything else is read from a temporary `snapshot`.
+    """
+    before = _sqlite_source_signature(db_path)
+    if _is_sqlite_idle(before):
+        try:
+            con = sqlite3.connect(_sqlite_ro_uri(db_path, immutable=True), uri=True)
+            try:
+                result = query(con)
+            finally:
+                con.close()
+            if _sqlite_source_signature(db_path) == before:
+                return result
+        except sqlite3.Error:
+            pass  # changed under the reader, or damaged: the snapshot decides
+    with _snapshot_dir(prefix) as tmp:
+        snap = tmp / "snapshot.db"
+        snapshot(db_path, snap)
+        con = sqlite3.connect(str(snap))
+        try:
+            con.execute("PRAGMA query_only = ON")
+            return query(con)
+        finally:
+            con.close()
+
+
 def sqlite_safe_backup(src_db: Path, dst_db: Path) -> None:
     """Write a consistent snapshot of `src_db` to `dst_db` without modifying the source directory.
 
@@ -1510,8 +1559,7 @@ def sqlite_safe_backup(src_db: Path, dst_db: Path) -> None:
     the verified file copy is the last resort.
     """
     sig = _sqlite_source_signature(src_db)
-    idle = sig[2] is None and (sig[1] is None or sig[1][1] == 0)
-    if idle:
+    if _is_sqlite_idle(sig):
         try:
             _copy_sqlite_stable(src_db, dst_db)
             return
@@ -1546,18 +1594,16 @@ def sqlite_safe_backup(src_db: Path, dst_db: Path) -> None:
 
 def inspect_conv_db(src_db: Path) -> Tuple[int, Optional[str], List[str], Optional[int], Optional[str]]:
     """Return (step_count, project_id, workspace_uris, interaction_mode, trajectory_id)."""
-    with _snapshot_dir("agy_inspect_") as tmp:
-        snap = Path(tmp) / "conv.db"
-        sqlite_safe_backup(src_db, snap)
-        con = sqlite3.connect(str(snap))
-        try:
-            con.execute("PRAGMA query_only = ON")
-            steps = con.execute("SELECT COUNT(*) FROM steps").fetchone()[0]
-            meta_row = con.execute("SELECT trajectory_id FROM trajectory_meta LIMIT 1").fetchone()
-            traj_id = meta_row[0] if meta_row else None
-            row = con.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
-        finally:
-            con.close()
+
+    def read(con: sqlite3.Connection) -> Tuple[int, Any, Any]:
+        return (
+            con.execute("SELECT COUNT(*) FROM steps").fetchone()[0],
+            con.execute("SELECT trajectory_id FROM trajectory_meta LIMIT 1").fetchone(),
+            con.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone(),
+        )
+
+    steps, meta_row, row = _query_sqlite(src_db, read, prefix="agy_inspect_", snapshot=sqlite_safe_backup)
+    traj_id = meta_row[0] if meta_row else None
     if row and row[0]:
         proj, uris, mode = parse_metadata_blob(row[0])
         return steps, proj, uris, mode, traj_id
@@ -1565,23 +1611,20 @@ def inspect_conv_db(src_db: Path) -> Tuple[int, Optional[str], List[str], Option
 
 
 def count_steps_readonly(db_path: Path) -> Optional[int]:
-    """Count steps in a (usually App-owned) conversation DB via a lock-free verified copy.
+    """Count steps in a (usually App-owned) conversation DB without taking any database lock.
 
-    The App's databases are never opened in place; returns None when no stable copy can be read.
+    Returns None when no consistent view can be read.
     """
     if not db_path.exists():
         return None
     try:
-        with _snapshot_dir("agy_cnt_") as tmp:
-            snap = Path(tmp) / "conv.db"
-            _copy_sqlite_stable(db_path, snap)
-            con = sqlite3.connect(str(snap))
-            try:
-                con.execute("PRAGMA query_only = ON")
-                n = con.execute("SELECT COUNT(*) FROM steps").fetchone()[0]
-            finally:
-                con.close()
-            return int(n)
+        return int(
+            _query_sqlite(
+                db_path,
+                lambda con: con.execute("SELECT COUNT(*) FROM steps").fetchone()[0],
+                prefix="agy_cnt_",
+            )
+        )
     except Exception:
         return None
 
@@ -1590,50 +1633,38 @@ def read_db_max_timestamp(db_path: Path) -> int:
     """Safely read maximum protobuf timestamp (Unix seconds) across metadata & steps."""
     if not db_path.exists():
         return 0
-    max_sec = 0
-    try:
-        with _snapshot_dir("agy_ts_") as tmp:
-            snap = Path(tmp) / "conv.db"
-            _copy_sqlite_stable(db_path, snap)
-            con = sqlite3.connect(str(snap))
-            try:
-                con.execute("PRAGMA query_only = ON")
-                row = con.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
-                if row and row[0]:
-                    _, t_sec = shift_nested_timestamp_fields(
-                        bytes(row[0]), {TRAJECTORY_CREATED_AT_FIELD}, 0
+
+    def read(con: sqlite3.Connection) -> int:
+        max_sec = 0
+        row = con.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
+        if row and row[0]:
+            _, max_sec = shift_nested_timestamp_fields(bytes(row[0]), {TRAJECTORY_CREATED_AT_FIELD}, 0)
+        step_cols = {r[1] for r in con.execute("PRAGMA table_info(steps)").fetchall()}
+        has_meta = "metadata" in step_cols
+        has_payload = "step_payload" in step_cols
+        if has_meta or has_payload:
+            sel_meta = "metadata" if has_meta else "NULL"
+            sel_payload = "step_payload" if has_payload else "NULL"
+            for meta_blob, payload_blob in con.execute(f"SELECT {sel_meta}, {sel_payload} FROM steps"):
+                if meta_blob:
+                    _, m_sec = shift_nested_timestamp_fields(
+                        bytes(meta_blob), STEP_METADATA_TIMESTAMP_FIELDS, 0
                     )
-                    if t_sec > max_sec:
-                        max_sec = t_sec
-                step_cols = {r[1] for r in con.execute("PRAGMA table_info(steps)").fetchall()}
-                has_meta = "metadata" in step_cols
-                has_payload = "step_payload" in step_cols
-                if has_meta or has_payload:
-                    sel = [
-                        "metadata" if has_meta else "NULL",
-                        "step_payload" if has_payload else "NULL",
-                    ]
-                    for meta_blob, payload_blob in con.execute(f"SELECT {sel[0]}, {sel[1]} FROM steps"):
-                        if meta_blob:
-                            _, m_sec = shift_nested_timestamp_fields(
-                                bytes(meta_blob), STEP_METADATA_TIMESTAMP_FIELDS, 0
-                            )
-                            if m_sec > max_sec:
-                                max_sec = m_sec
-                        if payload_blob:
-                            _, p_sec = shift_step_payload_timestamps(
-                                bytes(payload_blob),
-                                STEP_METADATA_TIMESTAMP_FIELDS,
-                                0,
-                                metadata_field=STEP_PAYLOAD_METADATA_FIELD,
-                            )
-                            if p_sec > max_sec:
-                                max_sec = p_sec
-            finally:
-                con.close()
-    except Exception:
+                    max_sec = max(max_sec, m_sec)
+                if payload_blob:
+                    _, p_sec = shift_step_payload_timestamps(
+                        bytes(payload_blob),
+                        STEP_METADATA_TIMESTAMP_FIELDS,
+                        0,
+                        metadata_field=STEP_PAYLOAD_METADATA_FIELD,
+                    )
+                    max_sec = max(max_sec, p_sec)
         return max_sec
-    return max_sec
+
+    try:
+        return _query_sqlite(db_path, read, prefix="agy_ts_")
+    except Exception:
+        return 0
 
 
 def sync_brain_incremental(src_brain: Path, dst_brain: Path) -> int:
@@ -2808,6 +2839,59 @@ def _run_batch_action(
     }
 
 
+class SyncCache:
+    """What the watch daemon learned from files that have not changed since.
+
+    Holds facts, never verdicts: filters, project routing and the clock are applied again on
+    every pass, so a config edit takes effect at once without re-reading any database. Each
+    entry is valid only for the exact file state it was read from.
+    """
+
+    def __init__(self) -> None:
+        self._entries: Dict[Tuple[str, str], Tuple[Any, Any]] = {}
+        self._used: Set[Tuple[str, str]] = set()
+
+    def get(self, kind: str, path: Path, state: Any, read: Callable[[], _T]) -> _T:
+        key = (kind, str(path))
+        self._used.add(key)
+        hit = self._entries.get(key)
+        if hit is not None and hit[0] == state:
+            return hit[1]
+        value = read()
+        self._entries[key] = (state, value)
+        return value
+
+    def forget(self, kind: str, path: Path) -> None:
+        """Drop a value that turned out to be incomplete; it is read again next time."""
+        self._entries.pop((kind, str(path)), None)
+
+    def count_steps(self, db_path: Path) -> Optional[int]:
+        """`count_steps_readonly` that remembers successful counts."""
+        state = _sqlite_source_signature(db_path)
+        steps = self.get("steps", db_path, state, lambda: count_steps_readonly(db_path))
+        if steps is None:
+            self.forget("steps", db_path)
+        return steps
+
+    def end_pass(self) -> None:
+        """Forget files that no longer matter, so a long-running daemon does not grow."""
+        self._entries = {k: v for k, v in self._entries.items() if k in self._used}
+        self._used = set()
+
+
+def _dir_signature(directory: Path) -> Tuple[Tuple[str, int, int], ...]:
+    """Names, mtimes and sizes of the JSON files in `directory`."""
+    try:
+        with os.scandir(directory) as it:
+            return tuple(
+                sorted(
+                    (e.name, e.stat().st_mtime_ns, e.stat().st_size) for e in it if e.name.endswith(".json")
+                )
+            )
+    except OSError:
+        return ()
+
+
 def run_sync_pass(
     *,
     gemini_dir: Path,
@@ -2825,7 +2909,9 @@ def run_sync_pass(
     pending_hot_reload: Optional[Dict[str, Any]] = None,
     config: Optional[Dict[str, Any]] = None,
     ignore_disabled: bool = False,
+    cache: Optional[SyncCache] = None,
 ) -> Dict[str, int]:
+    cache = cache if cache is not None else SyncCache()
     app_dir = gemini_dir / "antigravity"
     cli_dir = gemini_dir / "antigravity-cli"
     cli_convs = cli_dir / "conversations"
@@ -2872,6 +2958,7 @@ def run_sync_pass(
         "skipped_min_steps": 0,
         "skipped_filtered": 0,
         "skipped_invalid_record": 0,
+        "skipped_unreadable": 0,
         "errors": 0,
     }
 
@@ -2931,17 +3018,33 @@ def run_sync_pass(
         List[Tuple[str, str, str]], Dict[str, str], Dict[str, Tuple[str, str]]
     ]:
         nonlocal projects, project_names, previews
-        if projects is None:
-            projects = [] if eff_routing == "keep" else load_app_projects(gemini_dir / "config" / "projects")
-        if project_names is None:
-            project_names = load_project_name_map(gemini_dir / "config" / "projects")
-        if previews is None:
-            previews = load_cli_previews(cli_dir / "conversation_summaries.db")
+        if projects is None or project_names is None or previews is None:
+            proj_dir = gemini_dir / "config" / "projects"
+            proj_state = _dir_signature(proj_dir)
+            projects = (
+                []
+                if eff_routing == "keep"
+                else cache.get("projects", proj_dir, proj_state, lambda: load_app_projects(proj_dir))
+            )
+            project_names = cache.get(
+                "project_names", proj_dir, proj_state, lambda: load_project_name_map(proj_dir)
+            )
+            sum_db = cli_dir / "conversation_summaries.db"
+            previews = cache.get(
+                "previews", sum_db, _sqlite_source_signature(sum_db), lambda: load_cli_previews(sum_db)
+            )
+            # The loaders skip what they cannot read; only complete results may be kept
+            if len(project_names) < len(proj_state) + 2:  # + the two built-in names
+                cache.forget("projects", proj_dir)
+                cache.forget("project_names", proj_dir)
+            if not previews:
+                cache.forget("previews", sum_db)
         return projects, project_names, previews
 
     max_age_days = int(filters_cfg.get("max_age_days", 0) or 0)
     max_imported_total = int(filters_cfg.get("max_imported_total", 0) or 0)
     now_sec = int(time.time())
+    oldest_allowed_sec = now_sec - max_age_days * 86400 if max_age_days > 0 else 0
     alive_imported_count = sum(
         1
         for rec in import_map.values()
@@ -2949,6 +3052,7 @@ def run_sync_pass(
     )
 
     processed = 0
+    fresh_read = False
     for db_path, src_mtime_ns, src_size in db_entries:
         old_uuid = db_path.stem
         if wanted_ids is not None and old_uuid not in wanted_ids:
@@ -2987,6 +3091,11 @@ def run_sync_pass(
             stats["skipped_filtered"] += 1
             continue
 
+        # A file is never older than the newest step inside it: too old by mtime needs no reading
+        if not is_update and src_mtime_ns // 1_000_000_000 < oldest_allowed_sec:
+            stats["skipped_filtered"] += 1
+            continue
+
         # Check CLI active lock / WAL before touching SQLite
         # (an empty `-wal` is what a read-only visitor leaves behind, not an active session)
         has_wal = db_path.name in wal_stats
@@ -2994,8 +3103,25 @@ def run_sync_pass(
             stats["skipped_active"] += 1
             continue
 
+        def read_facts(path: Path = db_path) -> Any:
+            nonlocal fresh_read
+            fresh_read = True
+            try:
+                return inspect_conv_db(path)
+            except sqlite3.Error as exc:
+                if _is_permanent_sqlite_error(exc):
+                    return exc
+                raise
+
+        fresh_read = False
         try:
-            steps, orig_proj, uris, mode, _ = inspect_conv_db(db_path)
+            facts = cache.get("facts", db_path, _sqlite_source_signature(db_path), read_facts)
+            if isinstance(facts, Exception):
+                if not fresh_read:  # reported when it was read
+                    stats["skipped_unreadable"] += 1
+                    continue
+                raise facts
+            steps, orig_proj, uris, mode, _ = facts
         except Exception as e:
             stats["errors"] += 1
             print(f"[WARN] Failed reading {old_uuid[:8]}..: {e}", flush=True)
@@ -3034,8 +3160,7 @@ def run_sync_pass(
             if is_conversation_locked(app_dir / "presence", app_uuid):
                 stats["skipped_diverged"] += 1
                 continue
-            app_steps = count_steps_readonly(app_db)
-            if _app_clone_diverged(app_steps, prev_steps):
+            if _app_clone_diverged(cache.count_steps(app_db), prev_steps):
                 stats["skipped_diverged"] += 1
                 continue
 
@@ -3055,23 +3180,33 @@ def run_sync_pass(
         title, preview = preview_map.get(old_uuid, ("", ""))
         title_hint = title or preview
         src_ann = cli_dir / "annotations" / f"{old_uuid}.pbtxt"
-        candidate_title = compose_title(src_ann, title_hint, uris, eff_auto_title) or ""
-
-        src_last_mod_sec = (
-            resolve_source_last_modified_sec(db_path, src_mtime_ns) if max_age_days > 0 else 0
-        )
-        filter_reason = evaluate_filters(
-            filters_cfg=filters_cfg,
-            steps=steps,
-            interaction_mode=mode,
-            uris=uris,
-            orig_proj=orig_proj,
-            target_proj=target_proj,
-            project_names=proj_name_map,
-            title_candidates=(title, preview, candidate_title),
-            source_ts_sec=src_last_mod_sec,
-            now_sec=now_sec,
-        )
+        src_last_mod_sec = 0
+        if max_age_days > 0:
+            src_last_mod_sec = cache.get(
+                "last_modified",
+                db_path,
+                _sqlite_source_signature(db_path),
+                lambda: resolve_source_last_modified_sec(db_path, src_mtime_ns),
+            )
+        filter_reason: Optional[str] = None
+        # Titles come last: they need another file per conversation, most are already filtered out
+        for with_titles in (False, True) if filters_cfg.get("exclude_title_regex") else (False,):
+            filter_reason = filter_reason or evaluate_filters(
+                filters_cfg=filters_cfg,
+                steps=steps,
+                interaction_mode=mode,
+                uris=uris,
+                orig_proj=orig_proj,
+                target_proj=target_proj,
+                project_names=proj_name_map,
+                title_candidates=(
+                    (title, preview, compose_title(src_ann, title_hint, uris, eff_auto_title) or "")
+                    if with_titles
+                    else ()
+                ),
+                source_ts_sec=src_last_mod_sec,
+                now_sec=now_sec,
+            )
         if filter_reason is not None:
             if filter_reason == "min_steps":
                 stats["skipped_min_steps"] += 1
@@ -3235,6 +3370,8 @@ def run_sync_pass(
 
     if do_apply and map_dirty:
         save_import_map(map_path, import_map)
+    if wanted_ids is None and not limit:
+        cache.end_pass()
 
     if not quiet_noop or stats["created"] or stats["updated"] or stats["hot_reloaded"] or stats["errors"]:
         mode_label = "APPLY" if do_apply else "DRY-RUN"
@@ -3773,6 +3910,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
         pending_hr: Dict[str, Any] = {}
+        sync_cache = SyncCache()
         first_pass = True
 
         def _note_sync_error(message: Optional[str]) -> None:
@@ -3786,7 +3924,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         def _try_sync_pass(**kwargs: Any) -> Tuple[Optional[Dict[str, int]], Optional[str]]:
             """Run one pass without letting a failure kill the daemon; returns `(stats, error)`."""
             try:
-                result = run_sync_pass(**kwargs)
+                result = run_sync_pass(cache=sync_cache, **kwargs)
             except ImportMapError as exc:
                 err: Optional[str] = str(exc)
             except Exception as exc:

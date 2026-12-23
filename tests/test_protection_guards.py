@@ -82,13 +82,18 @@ class ProtectionGuardTest(unittest.TestCase):
 
     def test_unknown_step_count_blocks_removal(self) -> None:
         _cli_db, app_db = self.imported()
-        with mock.patch.object(sync_mod, "_copy_sqlite_stable", side_effect=sqlite3.OperationalError("busy")):
+        with mock.patch.object(sync_mod, "_query_sqlite", side_effect=sqlite3.OperationalError("busy")):
             res = self.action("remove_imported")
         self.assertTrue(app_db.exists())
         self.assertEqual(res["stats"]["protected"], 1)
 
     def test_failed_temp_cleanup_does_not_discard_the_count(self) -> None:
         _cli_db, app_db = self.imported()
+        app_con = sqlite3.connect(str(app_db))  # open in the App: read through a temp snapshot
+        self.addCleanup(app_con.close)
+        app_con.execute("PRAGMA journal_mode=WAL")
+        app_con.execute("UPDATE steps SET status = 3")
+        app_con.commit()
         real = tempfile.TemporaryDirectory.cleanup
 
         def scanner_holds_it(td: Any) -> None:
