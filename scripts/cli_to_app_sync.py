@@ -559,12 +559,8 @@ def normalize_uri_to_path(uri: str) -> Optional[str]:
     if not uri:
         return None
     s = uri.strip()
-    if s.lower().startswith("file:///"):
-        rest = s[8:]
-    elif s.lower().startswith("file://"):
-        rest = s[7:]
-    else:
-        rest = s
+    # "file:///c:/x" leaves "/c:/x", fixed below; on Linux and macOS the leading slash belongs to the path
+    rest = s[7:] if s.lower().startswith("file://") else s
     rest = urllib.parse.unquote(rest)
     rest = rest.replace("\\", "/")
     if rest.startswith("/") and len(rest) >= 3 and rest[2] == ":":
@@ -1700,10 +1696,13 @@ def read_db_max_timestamp(db_path: Path) -> int:
 
 
 def sync_brain_incremental(src_brain: Path, dst_brain: Path) -> int:
-    """Incrementally copy new or updated files from CLI brain dir into App brain dir."""
+    """Copy missing files, and files that are not older than their copy, into an App brain dir.
+
+    Returns how many files could not be copied.
+    """
     if not src_brain.exists():
         return 0
-    copied = 0
+    failed = 0
     for root, _dirs, files in os.walk(src_brain):
         rel = Path(root).relative_to(src_brain)
         dst_root = dst_brain / rel
@@ -1715,13 +1714,14 @@ def sync_brain_incremental(src_brain: Path, dst_brain: Path) -> int:
                 sst = sfile.stat()
                 if dfile.exists():
                     dst = dfile.stat()
-                    if dst.st_size == sst.st_size and dst.st_mtime_ns >= sst.st_mtime_ns:
+                    if dst.st_mtime_ns > sst.st_mtime_ns:
+                        continue
+                    if dst.st_mtime_ns == sst.st_mtime_ns and dst.st_size == sst.st_size:
                         continue
                 shutil.copy2(sfile, dfile)
-                copied += 1
             except OSError:
-                continue
-    return copied
+                failed += 1
+    return failed
 
 
 def compose_title(
@@ -2101,9 +2101,13 @@ def clone_or_update_conversation(
         def write_side_files() -> None:
             dst_brain = app_dir / "brain" / app_uuid
             if copy_brain:
-                sync_brain_incremental(cli_dir / "brain" / old_uuid, dst_brain)
+                missing = sync_brain_incremental(cli_dir / "brain" / old_uuid, dst_brain)
+                if missing:
+                    print(f"[WARN] {missing} artifact file(s) of {old_uuid[:8]}.. could not be copied.", flush=True)
             if extra_src_brain and extra_src_brain.exists() and extra_src_brain != dst_brain:
-                sync_brain_incremental(extra_src_brain, dst_brain)
+                missing = sync_brain_incremental(extra_src_brain, dst_brain)
+                if missing:  # the caller deletes the old copy next
+                    raise OSError(f"{missing} artifact file(s) of the existing App copy could not be copied")
             has_changes = (
                 any(x is not None for x in (effective_title, view_sec, resolved_sec, want_archived))
                 or clear_unread
