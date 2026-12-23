@@ -755,6 +755,44 @@ class V12FeaturesTests(unittest.TestCase):
                 srv.server_close()
                 th.join(timeout=3)
 
+    def test_cli_fallback_enforces_utf8_under_cp932_env(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy_ui_utf8_") as tmp:
+            gemini_dir = Path(tmp) / ".gemini"
+            (gemini_dir / "antigravity" / "conversations").mkdir(parents=True, exist_ok=True)
+            (gemini_dir / "antigravity-cli" / "conversations").mkdir(parents=True, exist_ok=True)
+            cfg = settings_ui.default_config()
+            cfg["import_tags"] = ["cli-sync", "檔案測試"]
+            (gemini_dir / "antigravity" / "cli_sync_config.json").write_text(
+                json.dumps(cfg, ensure_ascii=False), encoding="utf-8"
+            )
+            store = settings_ui.SettingsStore(
+                gemini_dir,
+                gemini_dir / "antigravity",
+                sync_script=SCRIPTS_DIR / "cli_to_app_sync.py",
+                allow_cli_fallback=True,
+                sidecar_wait_seconds=0.25,
+            )
+
+            old_utf8 = os.environ.get("PYTHONUTF8")
+            old_io = os.environ.get("PYTHONIOENCODING")
+            os.environ["PYTHONUTF8"] = "0"
+            os.environ["PYTHONIOENCODING"] = "cp932"
+            try:
+                status_code, payload = store.dispatch_action({"action": "sync_now", "params": {"force": True}})
+            finally:
+                if old_utf8 is None:
+                    os.environ.pop("PYTHONUTF8", None)
+                else:
+                    os.environ["PYTHONUTF8"] = old_utf8
+                if old_io is None:
+                    os.environ.pop("PYTHONIOENCODING", None)
+                else:
+                    os.environ["PYTHONIOENCODING"] = old_io
+
+            self.assertEqual(status_code, 200, payload)
+            self.assertTrue(payload.get("ok"), payload)
+            self.assertEqual(payload.get("via"), "cli_fallback")
+
 
 class FrontendStaticSafetyAuditTests(unittest.TestCase):
     def test_zero_external_cdn_and_zero_unsafe_dom_sinks(self) -> None:

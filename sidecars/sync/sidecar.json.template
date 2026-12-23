@@ -3,6 +3,8 @@
   "description": "Watches ~/.gemini/antigravity-cli/conversations and incrementally clone-syncs completed CLI conversations into Antigravity App with hot-reloaded config and instant hot reload.",
   "command": "__PYTHON_EXE__",
   "args": [
+    "-X",
+    "utf8",
     "-u",
     "__SYNC_SCRIPT__",
     "--watch"

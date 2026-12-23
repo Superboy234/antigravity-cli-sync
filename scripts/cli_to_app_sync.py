@@ -945,10 +945,9 @@ def is_desktop_app_running() -> bool:
     try:
         out = subprocess.check_output(
             ["tasklist", "/FI", "IMAGENAME eq Antigravity.exe", "/NH"],
-            text=True,
             stderr=subprocess.DEVNULL,
         )
-        return "Antigravity.exe" in out
+        return b"antigravity.exe" in out.lower()
     except Exception:
         return False
 
@@ -3261,7 +3260,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_utf8_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 with replacement so non-UTF-8 locales never crash print()."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfig = getattr(stream, "reconfigure", None)
+        if callable(reconfig):
+            try:
+                reconfig(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _configure_utf8_stdio()
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 

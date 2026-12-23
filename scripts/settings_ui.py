@@ -1164,14 +1164,20 @@ class SettingsStore:
 
         cmd = [
             sys.executable,
+            "-X",
+            "utf8",
             str(self.sync_script),
             "--gemini-dir",
             str(self.gemini_dir),
             *flags,
         ]
+        child_env = os.environ.copy()
+        child_env["PYTHONUTF8"] = "1"
+        child_env["PYTHONIOENCODING"] = "utf-8:replace"
         try:
             proc = subprocess.run(
                 cmd,
+                env=child_env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1807,7 +1813,19 @@ def _maybe_start_settings_modal_bridge(
         return None
 
 
+def _configure_utf8_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 with replacement so non-UTF-8 locales never crash print()."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfig = getattr(stream, "reconfigure", None)
+        if callable(reconfig):
+            try:
+                reconfig(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="CLI Conversation Sync Settings Web UI (Antigravity Sidecar & standalone)."
     )

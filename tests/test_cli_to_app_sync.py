@@ -1501,6 +1501,58 @@ class TestSyncReadabilityAndSafety(unittest.TestCase):
         finally:
             tempfile.tempdir = old_tempdir
 
+    def test_cli_utf8_stdio_survives_cp932_subprocess_with_traditional_chinese(self) -> None:
+        # Write a config containing Traditional Chinese chars unencodable in cp932 (e.g. '檔' \u6a94)
+        cfg = sync_mod.default_config()
+        cfg["import_tags"] = ["cli-sync", "檔案測試_繁體中文"]
+        cfg_path = self.app_dir / sync_mod.CONFIG_FILENAME
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+        # Also plant a tableless DB so run_sync_pass exercises its [WARN] print path
+        (self.cli_dir / "conversations").mkdir(parents=True, exist_ok=True)
+        bad_id = str(uuid.uuid4())
+        bad_db = self.cli_dir / "conversations" / f"{bad_id}.db"
+        con = sqlite3.connect(str(bad_db))
+        con.close()
+
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "0"
+        env["PYTHONIOENCODING"] = "cp932"
+
+        proc_cfg = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS_DIR / "cli_to_app_sync.py"),
+                "--gemini-dir",
+                str(self.gemini_dir),
+                "--show-config",
+            ],
+            env=env,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc_cfg.returncode, 0, proc_cfg.stderr.decode("utf-8", errors="replace"))
+        self.assertIn("檔案測試_繁體中文", proc_cfg.stdout.decode("utf-8"))
+
+        proc_apply = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS_DIR / "cli_to_app_sync.py"),
+                "--gemini-dir",
+                str(self.gemini_dir),
+                "--apply",
+            ],
+            env=env,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc_apply.returncode, 0, proc_apply.stderr.decode("utf-8", errors="replace"))
+        out_text = proc_apply.stdout.decode("utf-8", errors="replace")
+        self.assertIn("no such table: steps", out_text)
+        self.assertNotIn("UnicodeEncodeError", proc_apply.stderr.decode("utf-8", errors="replace"))
+
     def test_single_instance_lock_respects_stop_check_immediately(self) -> None:
         lock_path = self.app_dir / "stop_check.lock"
         lock1 = sync_mod.SingleInstanceLock(lock_path)
@@ -1528,6 +1580,15 @@ class TestSyncReadabilityAndSafety(unittest.TestCase):
             self.assertLess(elapsed, 2.0, f"Lock wait ignored stop_check (elapsed={elapsed:.2f}s)")
         finally:
             lock1.release()
+
+    def test_sidecar_templates_enable_utf8_mode(self) -> None:
+        for rel in ("sidecars/sync/sidecar.json.template", "sidecars/settings/sidecar.json.template"):
+            data = json.loads((REPO_ROOT / rel).read_text(encoding="utf-8"))
+            args = data.get("args", [])
+            self.assertIn("-X", args, f"Missing -X flag in {rel}")
+            idx = args.index("-X")
+            self.assertLess(idx + 1, len(args))
+            self.assertEqual(args[idx + 1], "utf8", f"Expected '-X utf8' in {rel}")
 
 
 if __name__ == "__main__":

@@ -3,6 +3,8 @@
   "description": "Settings and controls for CLI Conversation Sync: filter CLI sessions, toggle auto mark-as-read and sort-to-bottom, inspect synced history, and run one-click batch actions.",
   "command": "__PYTHON_EXE__",
   "args": [
+    "-X",
+    "utf8",
     "-u",
     "__SETTINGS_UI_SCRIPT__"
   ],

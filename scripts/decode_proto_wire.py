@@ -350,7 +350,18 @@ def decode_tree(
     return items
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfig = getattr(stream, "reconfigure", None)
+        if callable(reconfig):
+            try:
+                reconfig(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
 def main() -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Decode raw protobuf wire-format files.")
     parser.add_argument("path", type=Path, help="Path to .pb file")
     parser.add_argument("--max-depth", type=int, default=3)
