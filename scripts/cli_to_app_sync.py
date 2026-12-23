@@ -68,6 +68,9 @@ ACTION_QUEUE_DIRNAME = "cli_sync_action_queue"  # one file per request while the
 MAX_RECENT_ACTIONS = 32
 STATUS_FILENAME = "cli_sync_status.json"
 IMPORT_MAP_FILENAME = "cli_import_map.json"
+CONFIG_GONE_GRACE_SECONDS = 0.3
+# Actions that would apply the defaults to everything if the config file cannot be used
+CONFIG_DEPENDENT_ACTIONS = frozenset({"sync_now", "apply_existing", "apply_sort_to_bottom", "prune_filtered"})
 LEFTOVERS_FILENAME = "cli_sync_leftovers.json"  # App copies that could not be deleted yet
 WATCH_LOCK_FILENAME = "cli_sync_watch.lock"
 
@@ -408,13 +411,16 @@ class HotConfigLoader:
         self._last_error: Optional[str] = None
         self._last_warnings: List[str] = []
         self._retry_read = False
+        self.is_usable = True  # False while the file is broken and no valid version was ever read
 
     def _current_stat(self) -> Optional[Tuple[int, int]]:
         try:
             st = self.config_path.stat()
             return (st.st_mtime_ns, st.st_size)
-        except OSError:
+        except FileNotFoundError:
             return None
+        except OSError:
+            return (-1, -1)  # there, but not accessible right now: not the same as "no config"
 
     def has_stat_changed(self) -> bool:
         if not self._loaded_once:
@@ -434,6 +440,7 @@ class HotConfigLoader:
     ) -> Tuple[Dict[str, Any], bool, Optional[str]]:
         if not was_loaded:
             self._last_good_config["enabled"] = False
+            self.is_usable = False
         if not quiet and err != self._last_error:
             state = "keeping last valid configuration" if was_loaded else "sync is paused until it is fixed"
             print(f"[WARN] {err}; {state}.", flush=True)
@@ -446,6 +453,10 @@ class HotConfigLoader:
         Returns `(effective_config, changed, error_message)`.
         """
         cur_stat = self._current_stat()
+        if cur_stat is None and self._loaded_once and self._last_stat is not None:
+            # Some editors save by deleting and renaming; without a file the defaults would apply
+            time.sleep(CONFIG_GONE_GRACE_SECONDS)
+            cur_stat = self._current_stat()
         if self._loaded_once and cur_stat == self._last_stat and not self._retry_read:
             return copy.deepcopy(self._last_good_config), False, self._last_error
         self._retry_read = False
@@ -456,6 +467,7 @@ class HotConfigLoader:
         self._last_stat = cur_stat
 
         if cur_stat is None:
+            self.is_usable = True
             changed = was_loaded and prev_stat is not None
             self._last_good_config = default_config()
             self._last_error = None
@@ -484,6 +496,7 @@ class HotConfigLoader:
         cfg, warnings = normalize_config(parsed)
         changed = (not was_loaded) or (cfg != self._last_good_config) or (self._last_error is not None)
         self._last_good_config = cfg
+        self.is_usable = True
         self._last_error = None
         self._last_warnings = warnings
         if not quiet:
@@ -725,7 +738,10 @@ def _match_workspace_pattern(norm_path: str, pattern: str) -> bool:
     if not pat:
         return False
     if any(ch in pat for ch in ("*", "?", "[")):
-        return fnmatch.fnmatch(norm_path, pat)
+        # Patterns written before Linux and macOS paths kept their leading slash still have to match
+        return fnmatch.fnmatch(norm_path, pat) or (
+            norm_path.startswith("/") and fnmatch.fnmatch(norm_path[1:], pat)
+        )
     return pat in norm_path
 
 
@@ -2439,7 +2455,9 @@ def _remove_app_clone(app_dir: Path, app_uuid: str, *, ls_available: bool) -> Tu
             if p.exists():
                 p.unlink()
         except OSError:
-            return False, hot_deleted
+            if p == app_db:
+                return False, hot_deleted
+            # Without its database the copy is gone, whatever else is still in use
 
     brain_dir = app_dir / "brain" / app_uuid
     if brain_dir.exists():
@@ -3403,6 +3421,8 @@ def run_sync_pass(
         else set()
     )
 
+    app_is_silent = False  # one timeout per pass is enough to know
+
     # Retry any pending hot-reloads from previous ticks (e.g. App LS still warming up)
     if do_apply and eff_hot_reload and pending_hot_reload:
         for aid in list(pending_hot_reload.keys()):
@@ -3418,7 +3438,11 @@ def run_sync_pass(
                 stats["hot_reloaded"] += 1
                 del pending_hot_reload[aid]
             elif reason.startswith("err:"):
-                break  # no answer at all: do not wait for the timeout of every other one, too
+                # No answer at all: do not wait for the timeout of every other one, too. This one
+                # goes to the end, so that it cannot keep the others from being tried next time.
+                pending_hot_reload[aid] = pending_hot_reload.pop(aid)
+                app_is_silent = True
+                break
 
     # Fast scandir pass (stat-only) to find candidates without touching SQLite for unchanged rows
     db_entries: List[Tuple[Path, int, int]] = []
@@ -3695,6 +3719,9 @@ def run_sync_pass(
 
         if do_apply:
             use_hot_replace = bool(is_update and existing and eff_hot_reload and has_inherited_ls_env())
+            if use_hot_replace and app_is_silent:
+                stats["errors"] += 1  # it could only be rolled back again
+                continue
             old_app_uuid = existing["app_uuid"] if (is_update and existing) else None
             preserved_rpc: Dict[str, Any] = {}
             preserved_disk: Dict[str, Any] = {}
@@ -3757,7 +3784,11 @@ def run_sync_pass(
             hr_note = ""
             hot_replace_ok = False
             if eff_hot_reload:
-                ok, reason = hot_reload_conversation(app_uuid, eff_title, rpc_ann)
+                if app_is_silent:
+                    ok, reason = False, "postponed"
+                else:
+                    ok, reason = hot_reload_conversation(app_uuid, eff_title, rpc_ann)
+                    app_is_silent = reason.startswith("err:")
                 if ok:
                     stats["hot_reloaded"] += 1
                     hot_replace_ok = use_hot_replace
@@ -3917,7 +3948,11 @@ class StatusReporter:
         full["updated_at"] = _now_utc_iso()
         try:
             # Heartbeat only: regenerated on the next change, so skip the fsync.
-            _atomic_write_json(self.status_path, full, durable=False)
+            try:
+                _atomic_write_json(self.status_path, full, durable=False)
+            except UnicodeEncodeError:  # half of an emoji in the config or a request, valid in JSON
+                text = json.dumps(full, indent=2, ensure_ascii=True) + "\n"
+                _atomic_write_text(self.status_path, text, durable=False)
             self._last_fingerprint = fp
         except OSError:
             pass
@@ -4483,6 +4518,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if selected_actions:
         exit_code = 0
         for act in selected_actions:
+            if act in CONFIG_DEPENDENT_ACTIONS and not loader.is_usable:
+                print(f"[ERROR] Action '{act}' not run, the configuration cannot be used: {cfg_err}", flush=True)
+                exit_code = 1
+                continue
             act_params: Dict[str, Any] = {}
             if wanted:
                 act_params["ids"] = list(wanted)
@@ -4606,6 +4645,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             act = str(req_obj.get("action") or "")
             act_params = req_obj.get("params") if isinstance(req_obj.get("params"), dict) else {}
 
+            if act in CONFIG_DEPENDENT_ACTIONS and not loader.is_usable:
+                _record_action({
+                    "request_id": req_id,
+                    "action": act,
+                    "status": "error",
+                    "message": f"Not run, the configuration cannot be used: {loader.last_error}",
+                    "stats": {},
+                })
+                return False
+
             if act == "sync_now":
                 raw_req_ids = act_params.get("ids")
                 req_wanted: Optional[Set[str]] = (
@@ -4721,6 +4770,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             lock.release()
             print("[STOP] cli_to_app_sync watch daemon stopped cleanly.", flush=True)
         return 0
+
+    if not loader.is_usable:
+        print(f"[ERROR] Not run, the configuration cannot be used: {cfg_err}", flush=True)
+        return 1
 
     do_apply = bool(args.apply) and not bool(args.dry_run)
     if do_apply and not eff_cfg["hot_reload"] and is_desktop_app_running():

@@ -100,6 +100,28 @@ class LocalServiceTest(unittest.TestCase):
         called = self.run_pass(pending, lambda _cid: (False, None, "err:TimeoutError"))
         self.assertEqual(called, ["c0"])
         self.assertEqual(len(pending), 5, "they are tried again later")
+        self.assertEqual(next(iter(pending)), "c1", "one that never answers must not block the others")
+
+    def test_silent_app_costs_one_timeout_however_many_are_imported(self) -> None:
+        calls: List[str] = []
+
+        def rpc(method: str, _payload: Dict[str, Any]) -> Any:
+            calls.append(method)
+            return False, None, "err:TimeoutError"
+
+        env = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1", "ANTIGRAVITY_CSRF_TOKEN": "test-token"}
+        cfg = dict(sync_mod.default_config(), hot_reload=True)
+        pending: Dict[str, Any] = {}
+        with tempfile.TemporaryDirectory(prefix="agy_rpc_") as td:
+            for _ in range(4):
+                _create_synthetic_cli_conv(Path(td))
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                sync_mod, "call_conversation_rpc", rpc
+            ), contextlib.redirect_stdout(io.StringIO()):
+                stats = sync_mod.run_sync_pass(
+                    gemini_dir=Path(td), do_apply=True, wanted_ids=None, config=cfg, pending_hot_reload=pending
+                )
+        self.assertEqual((stats["created"], len(calls), len(pending)), (4, 1, 4))
 
     def test_a_refused_conversation_does_not_block_the_others(self) -> None:
         pending: Dict[str, Any] = {"c0": {}, "gone": {}, "c1": {}}

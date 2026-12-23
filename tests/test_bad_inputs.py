@@ -6,11 +6,14 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Any, Dict
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -60,6 +63,65 @@ class BadInputTest(unittest.TestCase):
         cfg, _changed, err = loader.load_if_changed(quiet=True)
         self.assertTrue(err)
         self.assertEqual((cfg["enabled"], cfg["auto_title"]), (True, False))
+
+    def test_broken_config_at_start_refuses_actions_that_need_it(self) -> None:
+        _create_synthetic_cli_conv(self.gemini)
+        self.cfg_path.write_text('{"enabled": false,, }', encoding="utf-8")
+        for flags in (["--apply", "--force"], ["--apply-existing"], ["--prune-filtered"]):
+            with self.subTest(flags), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(sync_mod.main(["--gemini-dir", str(self.gemini), *flags]), 1)
+                self.assertFalse((self.app_dir / "conversations").exists())
+
+        for action, request_id in (("sync_now", "r1"), ("hide_imported", "r2")):
+            status = self.run_daemon_action(action, request_id)
+            with self.subTest(action):
+                self.assertEqual(status["last_action"]["status"], "error" if action == "sync_now" else "ok")
+                self.assertFalse((self.app_dir / "conversations").exists())
+
+    def run_daemon_action(self, action: str, request_id: str) -> Dict[str, Any]:
+        self.req_path.write_text(json.dumps({"action": action, "request_id": request_id}), encoding="utf-8")
+        with open(self.gemini / "daemon.log", "wb") as log:
+            proc = subprocess.Popen(
+                [sys.executable, "-u", str(SCRIPTS_DIR / "cli_to_app_sync.py"),
+                 "--gemini-dir", str(self.gemini), "--watch", "--interval", "600"],
+                stdout=log, stderr=subprocess.STDOUT,
+            )
+            try:
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline and proc.poll() is None:
+                    try:
+                        status = json.loads((self.app_dir / sync_mod.STATUS_FILENAME).read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        status = {}
+                    if (status.get("last_action") or {}).get("request_id") == request_id:
+                        return status
+                    time.sleep(0.1)
+            finally:
+                proc.kill()
+                proc.wait(timeout=10)
+        self.fail("no answer: " + (self.gemini / "daemon.log").read_text(encoding="utf-8")[-500:])
+
+    def test_half_an_emoji_does_not_stop_the_daemon(self) -> None:
+        self.cfg_path.write_text('{"import_tags": ["\\ud83d"]}', encoding="utf-8")
+        self.assertEqual(self.run_daemon_action("sync_now", "r\ud83d")["last_action"]["status"], "ok")
+
+    def test_config_that_is_away_for_a_moment_keeps_the_running_configuration(self) -> None:
+        self.cfg_path.write_text('{"enabled": false}', encoding="utf-8")
+        loader = sync_mod.HotConfigLoader(self.cfg_path)
+        loader.load_if_changed(quiet=True)
+
+        self.cfg_path.unlink()
+        with mock.patch.object(
+            sync_mod.time, "sleep", lambda _s: self.cfg_path.write_text('{"enabled":  false}', encoding="utf-8")
+        ):
+            self.assertFalse(loader.load_if_changed(quiet=True)[0]["enabled"], "saved by delete and rename")
+
+        denied = PermissionError(13, "in use")
+        with mock.patch.object(Path, "stat", side_effect=denied), mock.patch("builtins.open", side_effect=denied):
+            self.assertFalse(loader.load_if_changed(quiet=True)[0]["enabled"], "not accessible")
+
+        self.cfg_path.unlink()
+        self.assertTrue(loader.load_if_changed(quiet=True)[0]["enabled"], "really removed")
 
     def test_missing_config_still_means_defaults(self) -> None:
         cfg, _changed, err = sync_mod.HotConfigLoader(self.cfg_path).load_if_changed(quiet=True)

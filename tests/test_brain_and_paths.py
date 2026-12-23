@@ -92,5 +92,13 @@ class WorkspacePathTest(unittest.TestCase):
                 self.assertEqual(sync_mod.normalize_uri_to_path(uri), path)
 
 
+class GlobCompatibilityTest(unittest.TestCase):
+    def test_globs_match_with_and_without_the_leading_slash(self) -> None:
+        path = sync_mod.normalize_uri_to_path("file:///home/me/secret-x")
+        for pattern in ("home/me/secret*", "/home/me/secret*"):
+            self.assertTrue(sync_mod._match_workspace_pattern(path, pattern), pattern)
+        self.assertFalse(sync_mod._match_workspace_pattern(path, "me/secret*"))
+
+
 if __name__ == "__main__":
     unittest.main()

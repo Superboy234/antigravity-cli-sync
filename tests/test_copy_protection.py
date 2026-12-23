@@ -320,6 +320,21 @@ class LeftoverCopyTest(CopyProtectionCase):
 
 
 class UserContentTest(CopyProtectionCase):
+    def test_removal_counts_once_the_database_is_gone(self) -> None:
+        """Otherwise an evicted copy would look like one the user deleted, and never come back."""
+        cid, _src = self.conv()
+        self.sync()
+        ann, real_unlink = self.annotation_of(cid), Path.unlink
+
+        def unlink(path: Path, *args: Any, **kwargs: Any) -> None:
+            if path == ann:
+                raise PermissionError(13, "in use")
+            real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", unlink):
+            stats = self.action("remove_imported")
+        self.assertEqual((stats["removed"], stats["errors"]), (1, 0))
+
     def test_conversation_rewound_and_continued_in_the_app_is_kept(self) -> None:
         cid, src = self.conv(steps=6)
         self.sync()
