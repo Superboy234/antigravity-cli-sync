@@ -56,6 +56,7 @@ MAX_PROJECT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_STATIC_ASSET_BYTES = 4 * 1024 * 1024  # 4 MiB
 HTTP_SOCKET_TIMEOUT_SEC = 15.0
 ACTION_QUEUE_DIRNAME = "cli_sync_action_queue"
+MAX_CONCURRENT_HTTP_REQUESTS = 64
 MAX_NESTED_REGEX_REPEAT = 16  # larger (or unlimited) repeat counts must not be nested
 
 VALID_PROJECT_ROUTING = ("match", "standalone", "dedicated", "keep")
@@ -1708,13 +1709,14 @@ def _without_non_finite(value: Any) -> Any:
 
 
 class SettingsUIServer(ThreadingHTTPServer):
-    """Loopback-only HTTP server with explicit security context."""
+    """Loopback-only HTTP server with explicit security context and bounded concurrency."""
 
     # On Windows SO_REUSEADDR lets a second socket bind a port that is already being served; elsewhere
     # it only skips the TIME_WAIT delay after a restart.
     allow_reuse_address = os.name != "nt"
     allow_reuse_port = False
     daemon_threads = True
+    request_queue_size = 32
 
     def __init__(
         self,
@@ -1736,6 +1738,7 @@ class SettingsUIServer(ThreadingHTTPServer):
         self.auth_token = auth_token
         self.embed_csrf_meta = embed_csrf_meta
         self.sdk_preload_path = sdk_preload_path
+        self._conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_HTTP_REQUESTS)
         super().__init__((host, port), SettingsUIRequestHandler)
 
     def server_bind(self) -> None:
@@ -1743,6 +1746,41 @@ class SettingsUIServer(ThreadingHTTPServer):
         if exclusive is not None:
             self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
         super().server_bind()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(timeout=0.5):
+            self._refuse_connection(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:  # no handler thread was started, so nobody else gives the slot back
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+    def _refuse_connection(self, request: Any) -> None:
+        """Answer 503 from the accept loop, without spending a thread on the connection."""
+        body = b'{"ok":false,"error":"Too many connections"}'
+        head = (
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        )
+        try:
+            request.settimeout(0.1)
+            request.sendall(head.encode("ascii") + body)
+            request.shutdown(socket.SHUT_WR)
+            # Closing with unread input resets the connection, and the client may lose the answer.
+            request.recv(65536)
+        except OSError:
+            pass
+        self.shutdown_request(request)
 
     @property
     def bound_port(self) -> int:

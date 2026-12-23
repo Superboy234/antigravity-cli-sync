@@ -1420,5 +1420,96 @@ class TitleRegexPolicyTests(unittest.TestCase):
                 self.assertIn("invalid regex", errors[0])
 
 
+class BoundedConcurrencyTests(_IsolatedServerCase):
+    """Handler threads are capped; excess connections get a cheap 503 from the accept loop."""
+
+    LIMIT = 3
+
+    def setUp(self) -> None:
+        with mock.patch.object(settings_ui, "MAX_CONCURRENT_HTTP_REQUESTS", self.LIMIT, create=True):
+            self.server = self._start_server()
+        self.port = self.server.bound_port
+
+    def _free_slots(self) -> int:
+        sem = self.server._conn_sem
+        taken = 0
+        while taken < self.LIMIT and sem.acquire(blocking=False):
+            taken += 1
+        for _ in range(taken):
+            sem.release()
+        return taken
+
+    def _wait_for_free_slots(self, expected: int, timeout: float = 30.0) -> None:
+        deadline = time.monotonic() + timeout
+        free = self._free_slots()
+        while free != expected and time.monotonic() < deadline:
+            time.sleep(0.02)
+            free = self._free_slots()
+        self.assertEqual(free, expected, "connection slots were not accounted for correctly")
+
+    def _open_idle_connection(self) -> socket.socket:
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=30.0)
+        self.addCleanup(sock.close)
+        return sock
+
+    def _read_all(self, sock: socket.socket) -> bytes:
+        sock.settimeout(30.0)
+        raw = bytearray()
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                return bytes(raw)
+            raw.extend(data)
+
+    def test_excess_connections_are_refused_with_503_and_slots_are_recycled(self) -> None:
+        self.assertGreaterEqual(self.server.request_queue_size, 16)
+
+        # Occupy every slot with a connection that never sends a request. Connections are accepted in
+        # order, so these own their slots before any later connection is looked at.
+        idle = [self._open_idle_connection() for _ in range(self.LIMIT)]
+
+        request = (
+            f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n"
+        ).encode("ascii")
+        for send_first in (True, False):
+            extra = self._open_idle_connection()
+            if send_first:
+                # A real client has usually sent its request before the server decides to refuse.
+                extra.sendall(request)
+            raw = self._read_all(extra)
+            head, _, body = raw.partition(b"\r\n\r\n")
+            lines = head.decode("ascii").split("\r\n")
+            self.assertEqual(lines[0], "HTTP/1.1 503 Service Unavailable")
+            headers = {k.strip().lower(): v.strip() for k, v in (ln.split(":", 1) for ln in lines[1:])}
+            self.assertEqual(headers["connection"], "close")
+            self.assertEqual(int(headers["content-length"]), len(body))
+            self.assertEqual(json.loads(body.decode("utf-8")), {"ok": False, "error": "Too many connections"})
+            extra.close()
+
+        # Nothing was leaked by the refusals, and hanging up frees the slots again.
+        self.assertEqual(self._free_slots(), 0)
+        for sock in idle:
+            sock.close()
+        self._wait_for_free_slots(self.LIMIT)
+        status, _, _ = _http_request(self.port, "GET", "/api/health")
+        self.assertEqual(status, 200)
+
+    def test_every_finished_request_returns_its_slot(self) -> None:
+        # Four times more requests than slots, one after another: a leak would run the server dry.
+        for i in range(self.LIMIT * 4):
+            self._wait_for_free_slots(self.LIMIT)
+            status, _, _ = _http_request(self.port, "GET", "/api/health")
+            self.assertEqual(status, 200, f"request {i} was refused")
+        # Error responses and broken requests give their slot back as well.
+        self._wait_for_free_slots(self.LIMIT)
+        status, _, _ = _http_request(self.port, "GET", "/api/unknown")
+        self.assertEqual(status, 404)
+        self._wait_for_free_slots(self.LIMIT)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=30.0) as sock:
+            sock.sendall(b"NOT-HTTP\r\n\r\n")
+            self._read_all(sock)
+        self._wait_for_free_slots(self.LIMIT)
+
+
 if __name__ == "__main__":
     unittest.main()
