@@ -1023,17 +1023,30 @@
   }
 
   // ---------- Data Loading & Actions ----------
+  // Rendering rebuilds the pane, so a background poll waits while a field is being edited:
+  // its text only reaches the draft with the `change` event and would be lost.
+  function isEditingInPane() {
+    const el = document.activeElement;
+    return Boolean(
+      el &&
+        el.matches &&
+        el.matches('input, textarea, select') &&
+        el.type !== 'checkbox' &&
+        el.closest(`#${PANE_ID}`)
+    );
+  }
+
   // A reply is applied only when it is still the latest request and no save/reset
   // completed after it was sent (both advance `stateReqSeq`); anything older would roll
   // the form back. Background polls (`fromPoll`) never stack on a pending request and
   // never replace the last good state with an error banner.
   async function loadState(preserveDraft = true, fromPoll = false) {
-    if (state.disposed || (fromPoll && state.stateLoadsInFlight > 0)) return;
+    if (state.disposed || (fromPoll && (state.stateLoadsInFlight > 0 || isEditingInPane()))) return;
     const reqSeq = ++state.stateReqSeq;
     state.stateLoadsInFlight += 1;
     try {
       const reply = await bridgeCall('get_state', {});
-      if (state.disposed || reqSeq !== state.stateReqSeq) return;
+      if (state.disposed || reqSeq !== state.stateReqSeq || (fromPoll && isEditingInPane())) return;
       if (!reply || !reply.ok || !reply.data) {
         if (!fromPoll) {
           state.configError = (reply && reply.data && reply.data.error) || t('errBridge');

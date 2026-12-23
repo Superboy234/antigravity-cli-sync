@@ -1779,6 +1779,53 @@ class ModalInjectorStaleResponseTests(NodeScenarioTestCase):
     }
 
 
+class ModalInjectorEditingTests(NodeScenarioTestCase):
+    """The 5 s poll rebuilds the pane; it must not take away the text being typed."""
+
+    HELPERS = r"""
+        const open = async () => {
+          const inj = h.loadInjector();
+          await inj.openTab({ pane: true });
+          const input = h.findAll(inj.pane(), (n) => n.matches('input') && n.type !== 'checkbox')[0];
+          assert.ok(input, 'a text field is shown');
+          input.value = 'half typed';
+          return { inj, input };
+        };
+        const answer = async (inj) => {
+          const waiting = inj.pending('get_state');
+          for (const call of waiting) inj.reply(call, inj.state());
+          await h.flush();
+          return waiting.length;
+        };
+    """
+
+    SCENARIOS = {
+        "poll_waits_while_a_field_is_edited_and_resumes_afterwards": r"""
+            const { inj, input } = await open();
+            inj.doc.activeElement = input;
+            inj.firePoll();
+            await h.flush();
+            await answer(inj);
+            assert.strictEqual(input.isConnected, true, 'the field is still there');
+            assert.strictEqual(input.value, 'half typed');
+
+            inj.doc.activeElement = inj.doc.body;
+            inj.firePoll();
+            await h.flush();
+            assert.strictEqual(await answer(inj), 1, 'polling goes on after leaving the field');
+            assert.strictEqual(input.isConnected, false, 'and the pane is refreshed');
+        """,
+        "answer_that_arrives_after_editing_began_is_dropped": r"""
+            const { inj, input } = await open();
+            inj.firePoll();
+            await h.flush();
+            inj.doc.activeElement = input;
+            assert.strictEqual(await answer(inj), 1);
+            assert.strictEqual(input.isConnected, true);
+        """,
+    }
+
+
 class ModalInjectorSerializationTests(NodeScenarioTestCase):
     """ui/settings_modal_injector.js: save, reset and batch actions exclude each other."""
 
