@@ -568,6 +568,7 @@ const INJECTOR_INTERNALS = [
   'refreshDisplayTimestamps',
   'setTabOpen',
   'renderPane',
+  'tryMountInSettingsModal',
 ];
 
 const PANE_ID = 'cli-sync-settings-pane';
@@ -847,6 +848,7 @@ class NodeScenarioTestCase(unittest.TestCase):
     """
 
     SCENARIOS: Dict[str, str] = {}
+    HELPERS: str = ""  # JavaScript shared by the scenarios of a class
     _results: Optional[Dict[str, Optional[str]]] = None
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
@@ -860,7 +862,7 @@ class NodeScenarioTestCase(unittest.TestCase):
         super().setUpClass()
         if NODE_BIN is None:
             raise unittest.SkipTest("node is not available on PATH")
-        cls._results = _run_node_scenarios(cls.SCENARIOS)
+        cls._results = _run_node_scenarios({k: cls.HELPERS + v for k, v in cls.SCENARIOS.items()})
 
 
 class FrontendSyntaxAndStaticAuditTests(unittest.TestCase):
@@ -2128,6 +2130,131 @@ class ModalInjectorLifecycleTests(NodeScenarioTestCase):
             assert.strictEqual(inj.win.listenerCount('keydown'), 1);
             assert.strictEqual(ui.sidebar.listenerCount('click'), 1);
             assert.strictEqual(ui.sidebar.querySelectorAll('#cli-sync-settings-nav-wrap').length, 1);
+        """,
+    }
+
+
+class ModalInjectorSettingsNavTests(NodeScenarioTestCase):
+    """ui/settings_modal_injector.js inside the settings sidebar of App 2.43."""
+
+    # The ids (or native names) of the first section's entries,
+    # and stand-ins for the sibling plugins, which append to the group they find once.
+    HELPERS = r"""
+        const order = (ui) => ui.groups[0].children.map((n) => n.id || n.querySelector('button').getAttribute('data-testid').slice(18));
+        const plugin = (inj, id, divider) => (ui) => {
+          for (const x of divider ? [divider, id] : [id]) {
+            const n = inj.doc.getElementById(x) || inj.doc.createElement('div');
+            n.id = x;
+            if (n.parentElement !== ui.groups[0]) ui.groups[0].appendChild(n);
+          }
+        };
+        const DIV = 'cli-sync-settings-nav-divider';
+        const NAV = 'cli-sync-settings-nav-wrap';
+    """
+
+    SCENARIOS = {
+        "entry_is_added_to_the_first_section_with_or_without_h1": r"""
+            for (const opts of [{}, { h1: null }, { h1: null, search: false }, { feedback: false }]) {
+              const inj = h.loadInjector();
+              const ui = inj.openSettings(opts);
+              inj.settle();
+              assert.deepStrictEqual(order(ui), ['Agent', 'Models', DIV, NAV], JSON.stringify(opts));
+              assert.strictEqual(ui.sidebar.querySelectorAll(`#${NAV}`).length, 1);
+              assert.strictEqual(inj.pane().parentElement, ui.rightPane);
+            }
+        """,
+        "repeated_scans_do_not_touch_the_dom": r"""
+            const inj = h.loadInjector();
+            const ui = inj.openSettings();
+            inj.settle();
+            const first = [...ui.groups[0].children];
+            let writes = 0;
+            for (const n of [ui.groups[0], ui.rightPane]) {
+              const real = n.insertBefore;
+              n.insertBefore = (...a) => { writes += 1; return real(...a); };
+            }
+            for (let i = 0; i < 5; i += 1) inj.api.tryMountInSettingsModal();
+            assert.strictEqual(writes, 0, 'a scan of a mounted dialog must not insert anything (it would trigger itself)');
+            assert.deepStrictEqual(ui.groups[0].children, first);
+        """,
+        "searching_removes_the_entry_and_clearing_brings_it_back": r"""
+            const inj = h.loadInjector();
+            const ui = inj.openSettings();
+            inj.settle();
+            for (let i = 0; i < 3; i += 1) {
+              ui.removeNav();
+              inj.settle();
+              assert.strictEqual(
+                ui.sidebar.querySelectorAll('[id^="cli-sync"]').length,
+                0,
+                'while searching there is no section, so nothing may be injected (not into Provide Feedback either)'
+              );
+              ui.renderNav();
+              inj.settle();
+              assert.deepStrictEqual(order(ui), ['Agent', 'Models', DIV, NAV]);
+            }
+            assert.strictEqual(ui.sidebar.listenerCount('click'), 1, 'remounting must not stack listeners');
+            const btn = ui.sidebar.querySelector('#cli-sync-settings-nav-btn');
+            btn.dispatch('click');
+            assert.strictEqual(inj.api.state.tabOpen, true, 'the new entry works');
+        """,
+        "open_tab_survives_a_search": r"""
+            const inj = h.loadInjector();
+            const ui = inj.openSettings();
+            inj.settle();
+            ui.sidebar.querySelector('#cli-sync-settings-nav-btn').dispatch('click');
+            ui.removeNav();
+            inj.settle();
+            ui.renderNav();
+            inj.settle();
+            assert.strictEqual(inj.api.state.tabOpen, true);
+            assert.strictEqual(ui.dialog.getAttribute('data-cli-sync-settings-open'), '1');
+            assert.strictEqual(inj.pane().parentElement, ui.rightPane);
+        """,
+        "order_does_not_depend_on_which_plugin_mounts_first": r"""
+            const seen = new Set();
+            for (const oursFirst of [true, false]) {
+              const inj = h.loadInjector();
+              const other = plugin(inj, 'gp-settings-nav-wrap');
+              const ui = inj.openSettings();
+              const mount = () => {
+                if (!oursFirst) other(ui);
+                inj.settle();
+                other(ui);
+                inj.settle();
+                seen.add(order(ui).join(' '));
+              };
+              mount();
+              ui.removeNav();
+              inj.settle();
+              ui.renderNav();
+              mount();
+            }
+            assert.deepStrictEqual([...seen], [`Agent Models ${DIV} ${NAV} gp-settings-nav-wrap`]);
+        """,
+        "shared_divider_is_used_whichever_plugin_mounts_first": r"""
+            const seen = new Set();
+            for (const oursFirst of [true, false]) {
+              const inj = h.loadInjector();
+              const other = plugin(inj, 'ag-theme-nav-wrap', 'ag-settings-nav-divider');
+              const ui = inj.openSettings();
+              if (!oursFirst) other(ui);
+              inj.settle();
+              other(ui);
+              inj.settle();
+              seen.add(order(ui).join(' '));
+            }
+            assert.deepStrictEqual([...seen], [`Agent Models ag-settings-nav-divider ${NAV} ag-theme-nav-wrap`]);
+        """,
+        "divider_returns_above_the_entry_when_the_shared_one_goes_away": r"""
+            const inj = h.loadInjector();
+            const other = plugin(inj, 'ag-theme-nav-wrap', 'ag-settings-nav-divider');
+            const ui = inj.openSettings();
+            other(ui);
+            inj.settle();
+            for (const id of ['ag-settings-nav-divider', 'ag-theme-nav-wrap']) inj.doc.getElementById(id).remove();
+            inj.api.tryMountInSettingsModal();
+            assert.deepStrictEqual(order(ui), ['Agent', 'Models', DIV, NAV]);
         """,
     }
 

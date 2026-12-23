@@ -330,7 +330,7 @@
     const nav = String((navigator && navigator.language) || '').toLowerCase();
     const docLang = String((document.documentElement && document.documentElement.lang) || '').toLowerCase();
     if (nav.startsWith('zh') || docLang.startsWith('zh')) return 'zh';
-    const sample = document.querySelector('[data-testid="settings-sidebar"] h1');
+    const sample = document.querySelector('[data-testid="settings-sidebar"] h1, [data-testid="settings-sidebar"] h2');
     if (sample && /[\u4e00-\u9fff]/.test(sample.textContent || '')) return 'zh';
     return 'en';
   }
@@ -1990,6 +1990,35 @@
     }
   }
 
+  // The first section of the native navigation: the list of entries that follows a section
+  // heading. Entries outside a section do not count ("Provide Feedback" stays visible while
+  // Settings Search hides the sections), so during a search there is no group to mount in.
+  function findFirstNavGroup(sidebar) {
+    const listRoot = sidebar.firstElementChild;
+    if (!listRoot) return null;
+    return (
+      Array.from(listRoot.children).find((child) => {
+        if (!child.querySelector('[data-testid^="settings-nav-item-"]')) return false;
+        const heading = child.previousElementSibling;
+        return child.classList.contains('flex-col') || Boolean(heading && heading.querySelector('h1, h2'));
+      }) || null
+    );
+  }
+
+  // Keep our nodes in one fixed place whatever order the plugins mount in: right after the
+  // native entries and the shared divider, before other plugins' nodes (the only children
+  // with an id). Nodes already in place are not touched, so a scan never triggers itself.
+  function placeInNavGroup(group, divider, navWrap) {
+    const own = divider ? [divider, navWrap] : [navWrap];
+    const rest = Array.from(group.children).filter((n) => n !== divider && n !== navWrap);
+    const sharedAt = rest.findIndex((n) => n.id === 'ag-settings-nav-divider');
+    const foreignAt = rest.findIndex((n) => n.id);
+    const at = sharedAt >= 0 ? sharedAt + 1 : foreignAt >= 0 ? foreignAt : rest.length;
+    const wanted = [...rest.slice(0, at), ...own, ...rest.slice(at)];
+    if (wanted.every((n, i) => group.children[i] === n)) return;
+    for (const n of own) group.insertBefore(n, rest[at] || null);
+  }
+
   function tryMountInSettingsModal() {
     if (state.disposed) return;
     const sidebar = document.querySelector('[data-testid="settings-sidebar"]');
@@ -2014,13 +2043,7 @@
       return;
     }
 
-    const listRoot = sidebar.firstElementChild;
-    const firstNavGroup =
-      listRoot &&
-      (Array.from(listRoot.children).find(
-        (child) => child.querySelector && child.querySelector('[data-testid^="settings-nav-item-"]')
-      ) ||
-        listRoot.children[1]);
+    const firstNavGroup = findFirstNavGroup(sidebar);
     const splitRow =
       sidebar.closest('.relative.flex.w-full.h-full') || dlg.querySelector('.relative.flex.w-full.h-full');
     const rightPane = splitRow && splitRow.children && splitRow.children[1];
@@ -2055,13 +2078,11 @@
     let divider = document.getElementById(DIVIDER_ID);
     if (hasOtherDivider) {
       if (divider) divider.remove();
+      divider = null;
     } else {
       if (!divider) {
         divider = document.createElement('div');
         divider.id = DIVIDER_ID;
-      }
-      if (divider.parentElement !== firstNavGroup) {
-        firstNavGroup.appendChild(divider);
       }
     }
 
@@ -2089,9 +2110,7 @@
       });
       navWrap.appendChild(btn);
     }
-    if (navWrap.parentElement !== firstNavGroup) {
-      firstNavGroup.appendChild(navWrap);
-    }
+    placeInNavGroup(firstNavGroup, divider, navWrap);
 
     let pane = document.getElementById(PANE_ID);
     if (!pane) {
@@ -2334,7 +2353,16 @@
     if (state.activeDlg) {
       const navOk = document.getElementById(NAV_WRAP_ID);
       const paneOk = document.getElementById(PANE_ID);
-      if (!state.activeDlg.isConnected || !navOk || !navOk.isConnected || !paneOk || !paneOk.isConnected) {
+      const twoDividers =
+        document.getElementById(DIVIDER_ID) && document.getElementById('ag-settings-nav-divider');
+      if (
+        !state.activeDlg.isConnected ||
+        !navOk ||
+        !navOk.isConnected ||
+        !paneOk ||
+        !paneOk.isConnected ||
+        twoDividers
+      ) {
         scheduleScan(60);
       }
       return;
