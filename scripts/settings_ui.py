@@ -196,14 +196,15 @@ def atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         last_err: Optional[OSError] = None
-        for attempt in range(5):
+        for attempt in range(6):
             try:
                 os.replace(str(tmp_path), str(target))
                 last_err = None
                 break
             except PermissionError as exc:
                 last_err = exc
-                time.sleep(0.01 * (2**attempt))
+                if attempt < 5:
+                    time.sleep(0.01 * (2**attempt))
         if last_err is not None:
             raise last_err
     except Exception:
@@ -599,6 +600,126 @@ def _get_win32_kernel32():
     return k32
 
 
+class CrossProcessFileLock:
+    """Exclusive OS file lock for cross-process coordination on shared JSON files."""
+
+    def __init__(self, lock_path: Path, *, wait_seconds: float = 5.0) -> None:
+        self.lock_path = lock_path
+        self.wait_seconds = max(0.0, float(wait_seconds))
+        self._handle: Any = None
+
+    def _try_acquire(self) -> bool:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            GENERIC_READ = 0x80000000
+            GENERIC_WRITE = 0x40000000
+            FILE_SHARE_READ = 0x00000001
+            FILE_SHARE_WRITE = 0x00000002
+            FILE_SHARE_DELETE = 0x00000004
+            OPEN_ALWAYS = 4
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+            LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+            LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+
+            class OVERLAPPED(ctypes.Structure):
+                _fields_ = [
+                    ("Internal", ctypes.c_void_p),
+                    ("InternalHigh", ctypes.c_void_p),
+                    ("Offset", wintypes.DWORD),
+                    ("OffsetHigh", wintypes.DWORD),
+                    ("hEvent", wintypes.HANDLE),
+                ]
+
+            k32 = _get_win32_kernel32()
+            h = k32.CreateFileW(
+                str(self.lock_path),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_ALWAYS,
+                0,
+                None,
+            )
+            if h == INVALID_HANDLE_VALUE:
+                return False
+            ov = OVERLAPPED()
+            ok = k32.LockFileEx(
+                h,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                ctypes.byref(ov),
+            )
+            if not ok:
+                k32.CloseHandle(h)
+                return False
+            self._handle = (k32, h, ov)
+            return True
+        else:
+            import fcntl
+
+            fh = open(self.lock_path, "a+b")
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fh.close()
+                return False
+            self._handle = fh
+            return True
+
+    def acquire(self) -> bool:
+        if self._try_acquire():
+            return True
+        if self.wait_seconds <= 0:
+            return False
+        deadline = time.monotonic() + self.wait_seconds
+        while time.monotonic() < deadline:
+            time.sleep(min(0.03, max(0.005, deadline - time.monotonic())))
+            if self._try_acquire():
+                return True
+        return False
+
+    def release(self) -> None:
+        if not self._handle:
+            return
+        if os.name == "nt":
+            import ctypes
+
+            k32, h, ov = self._handle
+            try:
+                k32.UnlockFileEx(h, 0, 1, 0, ctypes.byref(ov))
+            except Exception:
+                pass
+            try:
+                k32.CloseHandle(h)
+            except Exception:
+                pass
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                self._handle.close()
+            except Exception:
+                pass
+        self._handle = None
+
+    def __enter__(self) -> "CrossProcessFileLock":
+        if not self.acquire():
+            raise TimeoutError(f"Timed out acquiring file lock: {self.lock_path}")
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.release()
+
+
 def is_pid_alive(pid: Any) -> bool:
     """Check whether a local process with the given PID is currently running."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
@@ -747,6 +868,7 @@ class SettingsStore:
         self.action_request_path = app_data_dir / "cli_sync_action_request.json"
         self.import_map_path = app_data_dir / "cli_import_map.json"
         self.watch_lock_path = app_data_dir / "cli_sync_watch.lock"
+        self.config_lock_path = app_data_dir / ".cli_sync_config.json.lock"
         self.sync_script = sync_script or (Path(__file__).resolve().parent / "cli_to_app_sync.py")
         self.allow_cli_fallback = allow_cli_fallback
         self.sidecar_wait_seconds = max(0.2, float(sidecar_wait_seconds))
@@ -929,13 +1051,15 @@ class SettingsStore:
         if errors:
             return None, errors
         with self._config_lock:
-            atomic_write_json(self.config_path, normalized)
+            with CrossProcessFileLock(self.config_lock_path):
+                atomic_write_json(self.config_path, normalized)
         return normalized, []
 
     def reset_config(self) -> Dict[str, Any]:
         cfg = default_config()
         with self._config_lock:
-            atomic_write_json(self.config_path, cfg)
+            with CrossProcessFileLock(self.config_lock_path):
+                atomic_write_json(self.config_path, cfg)
         return cfg
 
     def read_status(self) -> Dict[str, Any]:
@@ -1770,7 +1894,11 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
             if body_err is not None:
                 self._send_json(body_err[0], {"ok": False, "error": body_err[1]})
                 return
-            saved, errors = self.server.store.save_config(body)
+            try:
+                saved, errors = self.server.store.save_config(body)
+            except TimeoutError as exc:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
+                return
             if errors or saved is None:
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
@@ -1784,7 +1912,11 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/config/reset" and self.command == "POST":
-            cfg = self.server.store.reset_config()
+            try:
+                cfg = self.server.store.reset_config()
+            except TimeoutError as exc:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
+                return
             self._send_json(
                 HTTPStatus.OK,
                 {"ok": True, "config": cfg, "saved_at": _utc_now_iso()},

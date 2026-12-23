@@ -8,15 +8,18 @@ directories and loopback servers bound to port 0; all fixtures are synthetic.
 
 from __future__ import annotations
 
+import functools
+import http.client
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -24,8 +27,6 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 UI_DIR = REPO_ROOT / "ui"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
-
-import http.client  # noqa: E402
 
 import settings_ui  # noqa: E402
 
@@ -320,6 +321,247 @@ class Win32CtypesSignatureTests(unittest.TestCase):
                 self.assertEqual(len(calls), 1, "is_pid_alive must use the typed kernel32 prototypes")
                 self.assertFalse(settings_ui.is_lock_held(lock_path))
                 self.assertEqual(len(calls), 2, "is_lock_held must use the typed kernel32 prototypes")
+
+
+_LOCK_HOLDER_CHILD = r"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import settings_ui
+
+lock = settings_ui.CrossProcessFileLock(Path(sys.argv[2]), wait_seconds=30.0)
+if not lock.acquire():
+    print("timeout", flush=True)
+    sys.exit(3)
+print("locked", flush=True)
+sys.stdin.readline()
+lock.release()
+print("released", flush=True)
+sys.stdin.readline()
+"""
+
+
+def _short_file_lock(wait_seconds: float = 0.25) -> Any:
+    """CrossProcessFileLock factory with a short wait, so contention tests stay fast."""
+    return functools.partial(settings_ui.CrossProcessFileLock, wait_seconds=wait_seconds)
+
+
+class CrossProcessFileLockTests(unittest.TestCase):
+    """The OS-level lock that serialises writers of the shared JSON files across processes."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="agy_ui_lock_")
+        self.addCleanup(self._tmp.cleanup)
+        # Parent directory intentionally missing: the lock must create it on demand.
+        self.lock_path = Path(self._tmp.name) / "antigravity" / ".unit.lock"
+
+    def _spawn_holder(self) -> "subprocess.Popen[str]":
+        proc = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "-c", _LOCK_HOLDER_CHILD, str(SCRIPTS_DIR), str(self.lock_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        def _reap() -> None:
+            if proc.poll() is None:
+                proc.kill()
+            try:
+                proc.communicate(timeout=30)
+            except Exception:
+                pass
+
+        self.addCleanup(_reap)
+        self.assertEqual(self._read_line(proc), "locked")
+        return proc
+
+    def _read_line(self, proc: "subprocess.Popen[str]", timeout: float = 90.0) -> str:
+        box: Dict[str, str] = {}
+
+        def _reader() -> None:
+            assert proc.stdout is not None
+            box["line"] = proc.stdout.readline()
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        t.join(timeout=timeout)
+        if t.is_alive():
+            self.fail("lock holder child did not answer in time")
+        return box.get("line", "").strip()
+
+    def test_second_acquirer_is_excluded_until_release(self) -> None:
+        first = settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=0)
+        second = settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=0)
+        self.assertTrue(first.acquire())
+        self.assertTrue(self.lock_path.exists())
+        try:
+            self.assertFalse(second.acquire())
+            with self.assertRaises(TimeoutError):
+                with settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=0.2):
+                    self.fail("entered the lock while another holder still owned it")
+        finally:
+            first.release()
+        first.release()  # releasing twice is harmless
+
+        with settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=0):
+            self.assertFalse(second.acquire())
+        self.assertTrue(second.acquire())
+        second.release()
+
+    def test_waiter_gets_the_lock_as_soon_as_the_holder_releases(self) -> None:
+        holder = settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=0)
+        self.assertTrue(holder.acquire())
+        releaser = threading.Timer(0.3, holder.release)
+        releaser.start()
+        started = time.monotonic()
+        try:
+            with settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=30.0):
+                waited = time.monotonic() - started
+        finally:
+            releaser.join(timeout=10)
+        self.assertGreaterEqual(waited, 0.2)
+
+    def test_lock_excludes_other_processes_until_released(self) -> None:
+        proc = self._spawn_holder()
+        self.assertFalse(settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=0).acquire())
+        with self.assertRaises(TimeoutError):
+            with settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=0.3):
+                self.fail("entered the lock while another process still owned it")
+
+        assert proc.stdin is not None
+        proc.stdin.write("\n")
+        proc.stdin.flush()
+        self.assertEqual(self._read_line(proc), "released")
+        mine = settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=30.0)
+        self.assertTrue(mine.acquire())
+        mine.release()
+        proc.stdin.write("\n")
+        proc.stdin.flush()
+        self.assertEqual(proc.wait(timeout=30), 0)
+
+    def test_lock_is_released_by_the_os_when_its_holder_dies(self) -> None:
+        # Unlike an "exists on disk" lock file, a crashed holder must never leave a stale lock behind.
+        proc = self._spawn_holder()
+        self.assertFalse(settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=0).acquire())
+        proc.kill()
+        proc.wait(timeout=30)
+        mine = settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=30.0)
+        self.assertTrue(mine.acquire())
+        mine.release()
+
+
+class ConfigSaveLockingTests(_IsolatedStoreCase):
+    """Config writes are serialised across processes and tolerate transient sharing violations."""
+
+    def test_save_and_reset_refuse_to_write_without_the_cross_process_lock(self) -> None:
+        holder = settings_ui.CrossProcessFileLock(self.app_dir / ".cli_sync_config.json.lock", wait_seconds=0)
+        self.assertTrue(holder.acquire())
+        try:
+            with mock.patch.object(settings_ui, "CrossProcessFileLock", _short_file_lock()):
+                with self.assertRaises(TimeoutError):
+                    self.store.save_config(settings_ui.default_config())
+                with self.assertRaises(TimeoutError):
+                    self.store.reset_config()
+            self.assertFalse(self.store.config_path.exists(), "nothing may be written without the lock")
+        finally:
+            holder.release()
+
+        cfg = settings_ui.default_config()
+        cfg["auto_mark_read"] = True
+        saved, errors = self.store.save_config(cfg)
+        self.assertEqual(errors, [])
+        self.assertIsNotNone(saved)
+        self.assertTrue(json.loads(self.store.config_path.read_text(encoding="utf-8"))["auto_mark_read"])
+        self.assertFalse(self.store.reset_config()["auto_mark_read"])
+        self.assertEqual(self.store.config_lock_path, self.app_dir / ".cli_sync_config.json.lock")
+
+    def test_concurrent_saves_and_reads_never_fail_or_leave_temp_files(self) -> None:
+        problems: List[str] = []
+
+        def _worker(seed: int) -> None:
+            try:
+                for i in range(8):
+                    cfg = settings_ui.default_config()
+                    cfg["auto_mark_read"] = bool((seed + i) % 2)
+                    cfg["sort_to_bottom_years"] = 1 + ((seed + i) % 20)
+                    saved, errors = self.store.save_config(cfg)
+                    if errors or saved is None:
+                        problems.append(f"worker {seed}: save rejected {errors}")
+                    loaded, exists, err = settings_ui.load_config_safe(self.store.config_path)
+                    if not exists or err is not None:
+                        problems.append(f"worker {seed}: read failed exists={exists} err={err}")
+                    elif loaded.get("schema_version") != 1:
+                        problems.append(f"worker {seed}: torn config {loaded!r}")
+            except Exception as exc:  # pragma: no cover - only on regression
+                problems.append(f"worker {seed}: {exc!r}")
+
+        threads = [threading.Thread(target=_worker, args=(n,)) for n in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=120)
+        self.assertFalse(any(t.is_alive() for t in threads), "config writers deadlocked")
+        self.assertEqual(problems, [])
+        self.assertEqual([p.name for p in self.app_dir.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_atomic_write_survives_five_consecutive_sharing_violations(self) -> None:
+        target = self.app_dir / "retry.json"
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def _flaky_replace(src: Any, dst: Any) -> None:
+            calls["n"] += 1
+            if calls["n"] <= 5:
+                raise PermissionError(13, "simulated sharing violation")
+            real_replace(src, dst)
+
+        with mock.patch.object(settings_ui.os, "replace", _flaky_replace), mock.patch.object(
+            settings_ui.time, "sleep", lambda _s: None
+        ):
+            settings_ui.atomic_write_json(target, {"ok": True})
+        self.assertEqual(calls["n"], 6)
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": True})
+
+        def _always_denied(src: Any, dst: Any) -> None:
+            raise PermissionError(13, "still locked")
+
+        with mock.patch.object(settings_ui.os, "replace", _always_denied), mock.patch.object(
+            settings_ui.time, "sleep", lambda _s: None
+        ):
+            with self.assertRaises(PermissionError):
+                settings_ui.atomic_write_json(target, {"ok": False})
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": True})
+        self.assertEqual([p.name for p in self.app_dir.iterdir() if p.name.endswith(".tmp")], [])
+
+
+class ConfigLockHttpTests(_IsolatedServerCase):
+    def test_config_writes_answer_503_while_the_config_lock_is_held_elsewhere(self) -> None:
+        server = self._start_server()
+        port = server.bound_port
+        auth = {"X-Sidecar-Token": server.auth_token}
+        raw_cfg = json.dumps(settings_ui.default_config()).encode("utf-8")
+        app_dir = server.store.app_data_dir
+
+        holder = settings_ui.CrossProcessFileLock(app_dir / ".cli_sync_config.json.lock", wait_seconds=0)
+        self.assertTrue(holder.acquire())
+        try:
+            with mock.patch.object(settings_ui, "CrossProcessFileLock", _short_file_lock()):
+                for method, path, body in (("PUT", "/api/config", raw_cfg), ("POST", "/api/config/reset", b"{}")):
+                    status, _, data = _http_request(port, method, path, body=body, headers=auth)
+                    self.assertEqual(status, 503, f"{method} {path} must report the busy lock as retryable")
+                    payload = json.loads(data.decode("utf-8"))
+                    self.assertFalse(payload["ok"])
+                    self.assertIn("lock", payload["error"].lower())
+            self.assertFalse((app_dir / "cli_sync_config.json").exists())
+        finally:
+            holder.release()
+
+        status, _, _ = _http_request(port, "PUT", "/api/config", body=raw_cfg, headers=auth)
+        self.assertEqual(status, 200)
+        status, _, _ = _http_request(port, "POST", "/api/config/reset", body=b"{}", headers=auth)
+        self.assertEqual(status, 200)
 
 
 if __name__ == "__main__":

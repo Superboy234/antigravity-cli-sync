@@ -467,13 +467,19 @@ def handle_bridge_rpc(
         return 200, store.get_state_payload(mode="settings_modal")
 
     if method == "save_config":
-        saved, errors = store.save_config(payload)
+        try:
+            saved, errors = store.save_config(payload)
+        except TimeoutError as exc:
+            return 503, {"ok": False, "error": str(exc)}
         if errors or saved is None:
             return 400, {"ok": False, "error": "; ".join(errors), "errors": errors}
         return 200, {"ok": True, "config": saved}
 
     if method == "reset_config":
-        cfg = store.reset_config()
+        try:
+            cfg = store.reset_config()
+        except TimeoutError as exc:
+            return 503, {"ok": False, "error": str(exc)}
         return 200, {"ok": True, "config": cfg}
 
     if method == "get_imported":
