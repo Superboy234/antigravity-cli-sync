@@ -1208,7 +1208,8 @@
       }
     }
 
-    const reply = await bridgeCall('dispatch_action', { action, params }, 35000);
+    // Longer than the server may take: waiting for the daemon, then up to 180 s for a direct sync
+    const reply = await bridgeCall('dispatch_action', { action, params }, 200000);
     if (state.disposed) return;
     if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
       const msg =

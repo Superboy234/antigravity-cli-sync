@@ -1852,6 +1852,16 @@ class ModalInjectorSerializationTests(NodeScenarioTestCase):
             assert.strictEqual(await third, false);
             assert.strictEqual(st.saving, false, 'a failed save releases the lock');
         """,
+        "action_waits_longer_than_a_direct_sync_may_take": r"""
+            const inj = h.loadInjector();
+            await inj.openTab({ pane: true });
+            const before = new Set(inj.timers.live.keys());
+            inj.api.runAction('sync_now', { force: true });
+            await h.flush();
+            const limits = [...inj.timers.live].filter(([id, t]) => !before.has(id) && t.kind === 'timeout');
+            const longest = Math.max(...limits.map(([, t]) => t.delay));
+            assert.ok(longest > 180000 + 2500, `gives up after ${longest} ms`);
+        """,
         "save_and_reset_are_refused_while_an_action_runs": r"""
             const inj = h.loadInjector();
             await inj.openTab({ pane: true });
