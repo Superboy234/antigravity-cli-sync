@@ -2810,6 +2810,9 @@ def _run_batch_action(
 
                     if new_app_uuid != app_uuid:
                         staged_uuid = new_app_uuid
+                    copied_steps = count_steps_readonly(app_dir / "conversations" / f"{new_app_uuid}.db")
+                    if copied_steps is not None:
+                        steps_now = copied_steps  # the CLI may have added steps since they were counted
 
                     # Sync archive state if apply_existing explicitly requested it
                     if action_norm == "apply_existing" and params.get("sync_archive"):
@@ -3520,6 +3523,11 @@ def run_sync_pass(
                 stats["errors"] += 1
                 print(f"[WARN] Failed syncing {old_uuid[:8]}..: {e}", flush=True)
                 continue
+            # The CLI may have added steps since they were counted. Recording too few would make this
+            # copy look continued in the App, and it would never be updated again.
+            copied_steps = count_steps_readonly(app_dir / "conversations" / f"{app_uuid}.db")
+            if copied_steps is not None:
+                steps = copied_steps
 
             rpc_ann = _build_rpc_annotations(
                 title=eff_title,
