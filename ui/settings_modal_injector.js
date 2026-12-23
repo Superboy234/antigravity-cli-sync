@@ -352,6 +352,7 @@
     histQuery: '',
     histState: 'all',
     busyAction: false,
+    saving: false,
     stateReqSeq: 0,
     stateLoadsInFlight: 0,
     importedReqSeq: 0,
@@ -1056,8 +1057,11 @@
     renderPane();
   }
 
-  async function saveConfig() {
-    if (!state.draft) return false;
+  // Save, reset and batch actions exclude each other: `saving` covers a save/reset in
+  // flight, `busyAction` a batch action. Only an action that already holds
+  // `busyAction` may save (its implicit "save the form first" step).
+  async function saveConfig(allowDuringAction = false) {
+    if (!state.draft || state.saving || (!allowDuringAction && state.busyAction)) return false;
     if (state.draft.project_routing === 'dedicated' && !String(state.draft.dedicated_project_id || '').trim()) {
       showToast(t('errDedicated'), true);
       return false;
@@ -1067,33 +1071,49 @@
       showToast(t('errRegex') + rxErr, true);
       return false;
     }
-    const reply = await bridgeCall('save_config', state.draft);
-    if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
-      showToast((reply && reply.data && reply.data.error) || t('actionFailed'), true);
-      return false;
+    state.saving = true;
+    try {
+      const reply = await bridgeCall('save_config', state.draft);
+      if (state.disposed) return false;
+      if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
+        showToast((reply && reply.data && reply.data.error) || t('actionFailed'), true);
+        return false;
+      }
+      state.stateReqSeq += 1; // discard state snapshots requested before this save
+      state.serverConfig = deepClone(reply.data.config);
+      state.draft = deepClone(reply.data.config);
+      state.configError = '';
+      showToast(t('savedOk'), false);
+      refreshDisplayTimestamps();
+      return true;
+    } finally {
+      state.saving = false;
+      // The toast above rendered the Save button while `saving` was still set.
+      if (!state.disposed) renderPane();
     }
-    state.stateReqSeq += 1; // discard state snapshots requested before this save
-    state.serverConfig = deepClone(reply.data.config);
-    state.draft = deepClone(reply.data.config);
-    state.configError = '';
-    showToast(t('savedOk'), false);
-    refreshDisplayTimestamps();
-    return true;
   }
 
   async function resetConfig() {
+    if (state.saving || state.busyAction) return;
     if (!window.confirm(t('resetConfirm'))) return;
-    const reply = await bridgeCall('reset_config', {});
-    if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
-      showToast((reply && reply.data && reply.data.error) || t('actionFailed'), true);
-      return;
+    state.saving = true;
+    try {
+      const reply = await bridgeCall('reset_config', {});
+      if (state.disposed) return;
+      if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
+        showToast((reply && reply.data && reply.data.error) || t('actionFailed'), true);
+        return;
+      }
+      state.stateReqSeq += 1; // discard state snapshots requested before this reset
+      state.serverConfig = deepClone(reply.data.config);
+      state.draft = deepClone(reply.data.config);
+      state.configError = '';
+      showToast(t('resetOk'), false);
+      refreshDisplayTimestamps();
+    } finally {
+      state.saving = false;
+      if (!state.disposed) renderPane();
     }
-    state.stateReqSeq += 1; // discard state snapshots requested before this reset
-    state.serverConfig = deepClone(reply.data.config);
-    state.draft = deepClone(reply.data.config);
-    state.configError = '';
-    showToast(t('resetOk'), false);
-    refreshDisplayTimestamps();
   }
 
   function applyQuickPreset(presetName) {
@@ -1128,76 +1148,9 @@
     showToast(t('presetApplied'), false);
   }
 
-  async function runTwoStepPrune(removeAll) {
-    if (state.busyAction) return;
-    if (!removeAll && isDirty()) {
-      const ok = await saveConfig();
-      if (!ok) return;
-    }
-    state.busyAction = true;
-    renderPane();
-    let previewStats = null;
-    try {
-      const reply = await bridgeCall(
-        'dispatch_action',
-        {
-          action: 'preview_prune',
-          params: removeAll ? { remove_all: true } : {},
-        },
-        20000
-      );
-      if (!reply || !reply.ok || !reply.data || !reply.data.ok || !reply.data.result || !reply.data.result.stats) {
-        const msg =
-          (reply && reply.data && (reply.data.error || (reply.data.result && reply.data.result.message))) ||
-          t('actionFailed');
-        showToast(`${t('actionFailed')}: ${msg}`, true);
-        return;
-      }
-      previewStats = reply.data.result.stats;
-    } finally {
-      state.busyAction = false;
-      renderPane();
-    }
-
-    const wouldPrune = Number(previewStats.would_prune || 0);
-    const wouldKeep = Number(previewStats.would_keep || 0);
-    const prot = Number(previewStats.protected || 0);
-    const total = Number(previewStats.total_alive || 0);
-    if (wouldPrune <= 0) {
-      showToast(`${t('pruneNoneFound')} (${wouldKeep} / ${total}, protected=${prot}).`, false);
-      return;
-    }
-
-    const reasonPairs = Object.entries(previewStats.reasons || {})
-      .map(([k, v]) => `${k}: ${v}`)
-      .join(', ');
-    const lines = [
-      t('pruneConfirmHeader'),
-      '',
-      t('pruneConfirmStats')
-        .replace('{prune}', String(wouldPrune))
-        .replace('{keep}', String(wouldKeep))
-        .replace('{prot}', String(prot))
-        .replace('{total}', String(total)),
-    ];
-    if (reasonPairs) {
-      lines.push(t('pruneConfirmReasons').replace('{reasons}', reasonPairs));
-    }
-    lines.push('', t('pruneConfirmAsk'));
-    if (!window.confirm(lines.join('\n'))) {
-      return;
-    }
-
-    await runAction(removeAll ? 'remove_imported' : 'prune_filtered', {});
-  }
-
-  async function runAction(action, extraParams = {}) {
-    if (state.busyAction) return;
-    if (action === 'apply_existing' && isDirty()) {
-      const ok = await saveConfig();
-      if (!ok) return;
-    }
-    state.busyAction = true;
+  // Runs one action request and reports its outcome. The caller holds `busyAction`
+  // and refreshes afterwards.
+  async function _executeActionLocked(action, extraParams = {}) {
     showToast(t('actionRunning'), false);
 
     const params = Object.assign({}, extraParams);
@@ -1219,25 +1172,111 @@
       }
     }
 
+    const reply = await bridgeCall('dispatch_action', { action, params }, 35000);
+    if (state.disposed) return;
+    if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
+      const msg =
+        (reply && reply.data && (reply.data.error || (reply.data.result && reply.data.result.message))) ||
+        t('actionFailed');
+      showToast(`${t('actionFailed')}: ${msg}`, true);
+    } else if (reply.data.pending) {
+      showToast(t('actionQueued'), false);
+    } else {
+      const detail =
+        (reply.data.result && reply.data.result.message) || reply.data.message || action;
+      showToast(`${t('actionDone')}: ${detail}`, false);
+    }
+  }
+
+  async function runTwoStepPrune(removeAll) {
+    if (state.busyAction || state.saving) return;
+    state.busyAction = true;
+    renderPane();
+    let executed = false;
     try {
-      const reply = await bridgeCall('dispatch_action', { action, params }, 35000);
-      if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
+      if (!removeAll && isDirty()) {
+        const ok = await saveConfig(true);
+        if (!ok) return;
+      }
+      const reply = await bridgeCall(
+        'dispatch_action',
+        {
+          action: 'preview_prune',
+          params: removeAll ? { remove_all: true } : {},
+        },
+        20000
+      );
+      if (state.disposed) return;
+      if (!reply || !reply.ok || !reply.data || !reply.data.ok || !reply.data.result || !reply.data.result.stats) {
         const msg =
           (reply && reply.data && (reply.data.error || (reply.data.result && reply.data.result.message))) ||
           t('actionFailed');
         showToast(`${t('actionFailed')}: ${msg}`, true);
-      } else if (reply.data.pending) {
-        showToast(t('actionQueued'), false);
-      } else {
-        const detail =
-          (reply.data.result && reply.data.result.message) || reply.data.message || action;
-        showToast(`${t('actionDone')}: ${detail}`, false);
+        return;
       }
+      const previewStats = reply.data.result.stats;
+
+      const wouldPrune = Number(previewStats.would_prune || 0);
+      const wouldKeep = Number(previewStats.would_keep || 0);
+      const prot = Number(previewStats.protected || 0);
+      const total = Number(previewStats.total_alive || 0);
+      if (wouldPrune <= 0) {
+        showToast(`${t('pruneNoneFound')} (${wouldKeep} / ${total}, protected=${prot}).`, false);
+        return;
+      }
+
+      const reasonPairs = Object.entries(previewStats.reasons || {})
+        .map(([k, v]) => `${k}: ${v}`)
+        .join(', ');
+      const lines = [
+        t('pruneConfirmHeader'),
+        '',
+        t('pruneConfirmStats')
+          .replace('{prune}', String(wouldPrune))
+          .replace('{keep}', String(wouldKeep))
+          .replace('{prot}', String(prot))
+          .replace('{total}', String(total)),
+      ];
+      if (reasonPairs) {
+        lines.push(t('pruneConfirmReasons').replace('{reasons}', reasonPairs));
+      }
+      lines.push('', t('pruneConfirmAsk'));
+      if (!window.confirm(lines.join('\n'))) {
+        return;
+      }
+
+      executed = true;
+      await _executeActionLocked(removeAll ? 'remove_imported' : 'prune_filtered', {});
     } finally {
       state.busyAction = false;
-      await loadState(true);
-      await loadImported();
-      refreshDisplayTimestamps();
+      if (!state.disposed) {
+        if (executed) {
+          await loadState(true);
+          await loadImported();
+          refreshDisplayTimestamps();
+        } else {
+          renderPane();
+        }
+      }
+    }
+  }
+
+  async function runAction(action, extraParams = {}) {
+    if (state.busyAction || state.saving) return;
+    state.busyAction = true;
+    try {
+      if (action === 'apply_existing' && isDirty()) {
+        const ok = await saveConfig(true);
+        if (!ok) return;
+      }
+      await _executeActionLocked(action, extraParams);
+    } finally {
+      state.busyAction = false;
+      if (!state.disposed) {
+        await loadState(true);
+        await loadImported();
+        refreshDisplayTimestamps();
+      }
     }
   }
 
@@ -1901,7 +1940,8 @@
       });
       const saveBtn = el('button', 'cs-btn cs-btn-primary', t('saveApply'));
       saveBtn.type = 'button';
-      saveBtn.addEventListener('click', saveConfig);
+      saveBtn.disabled = state.busyAction || state.saving;
+      saveBtn.addEventListener('click', () => saveConfig(false));
       acts.appendChild(discBtn);
       acts.appendChild(saveBtn);
       saveBar.appendChild(acts);

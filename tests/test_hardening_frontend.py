@@ -487,6 +487,7 @@ const INJECTOR_INTERNALS = [
   'runTwoStepPrune',
   'refreshDisplayTimestamps',
   'setTabOpen',
+  'renderPane',
 ];
 
 const PANE_ID = 'cli-sync-settings-pane';
@@ -1589,6 +1590,249 @@ class ModalInjectorStaleResponseTests(NodeScenarioTestCase):
             inj.fireTimestampSync();
             await h.flush();
             assert.strictEqual(inj.pending('get_display_timestamps').length, 1, 'the timestamp poll keeps running');
+        """,
+    }
+
+
+class ModalInjectorSerializationTests(NodeScenarioTestCase):
+    """ui/settings_modal_injector.js: save, reset and batch actions exclude each other."""
+
+    SCENARIOS = {
+        "double_save_sends_one_request": r"""
+            const inj = h.loadInjector();
+            await inj.openTab();
+            const st = inj.api.state;
+            st.draft.interval = 7;
+            const first = inj.api.saveConfig();
+            const second = inj.api.saveConfig();
+            await h.flush();
+            assert.strictEqual(inj.by('save_config').length, 1, 'a second save must not be sent while one is in flight');
+            assert.strictEqual(await second, false);
+            inj.reply(inj.pending('save_config')[0], { ok: true, config: inj.config({ interval: 7 }) });
+            assert.strictEqual(await first, true);
+            assert.strictEqual(st.saving, false);
+
+            st.draft.interval = 8;
+            const third = inj.api.saveConfig();
+            await h.flush();
+            assert.strictEqual(inj.by('save_config').length, 2, 'the next save goes out again');
+            inj.reply(inj.pending('save_config')[0], { ok: false, error: 'read-only' }, { ok: false, status: 500 });
+            assert.strictEqual(await third, false);
+            assert.strictEqual(st.saving, false, 'a failed save releases the lock');
+        """,
+        "save_and_reset_are_refused_while_an_action_runs": r"""
+            const inj = h.loadInjector();
+            await inj.openTab({ pane: true });
+            const st = inj.api.state;
+            st.draft.interval = 7;
+            const running = inj.api.runAction('sync_now', { force: true });
+            await h.flush();
+            assert.strictEqual(inj.pending('dispatch_action').length, 1);
+            assert.strictEqual(st.busyAction, true);
+
+            const [save] = inj.buttons(inj.api.t('saveApply'));
+            assert.ok(save, 'the save bar is rendered for a dirty draft');
+            assert.strictEqual(save.disabled, true, 'the Save button is disabled while an action runs');
+            save.dispatch('click'); // a click that slips through must still be refused
+            inj.api.saveConfig();
+            inj.api.resetConfig();
+            await h.flush();
+            assert.strictEqual(inj.by('save_config').length, 0, 'no save while an action runs');
+            assert.strictEqual(inj.by('reset_config').length, 0, 'no reset while an action runs');
+            assert.strictEqual(inj.confirms.length, 0, 'reset must not even ask while an action runs');
+
+            inj.reply(inj.pending('dispatch_action')[0], { ok: true, result: { message: 'synced' } });
+            await h.flush();
+            inj.reply(inj.pending('get_state')[0], inj.state());
+            await h.flush();
+            inj.reply(inj.pending('get_imported')[0], h.clone(h.fixture.imported));
+            await running;
+            assert.strictEqual(st.busyAction, false);
+            assert.strictEqual(st.draft.interval, 7, 'the unsaved edit survives the action');
+            assert.strictEqual(inj.buttons(inj.api.t('saveApply'))[0].disabled, false, 'Save is enabled again afterwards');
+        """,
+        "actions_are_refused_while_a_save_is_in_flight": r"""
+            const inj = h.loadInjector();
+            await inj.openTab();
+            const st = inj.api.state;
+            st.draft.interval = 7;
+            const saving = inj.api.saveConfig();
+            await h.flush();
+            inj.api.runAction('apply_existing');
+            inj.api.runTwoStepPrune(false);
+            await h.flush();
+            assert.strictEqual(inj.by('save_config').length, 1, 'an action must not start a second save');
+            assert.strictEqual(inj.by('dispatch_action').length, 0, 'no action while a save is in flight');
+            inj.reply(inj.pending('save_config')[0], { ok: true, config: inj.config({ interval: 7 }) });
+            assert.strictEqual(await saving, true);
+            await h.flush();
+            assert.strictEqual(inj.by('dispatch_action').length, 0, 'the refused action is not replayed later');
+            assert.strictEqual(st.busyAction, false);
+        """,
+        "two_step_prune_holds_the_lock_from_save_to_execute": r"""
+            const inj = h.loadInjector();
+            await inj.openTab();
+            const st = inj.api.state;
+            st.draft.interval = 7;
+            const prune = inj.api.runTwoStepPrune(false);
+            await h.flush();
+
+            // 1. The dirty form is saved first, already under the action lock.
+            assert.strictEqual(st.busyAction, true, 'the lock is taken before the implicit save');
+            assert.strictEqual(inj.pending('save_config').length, 1);
+            inj.api.runTwoStepPrune(false);
+            inj.api.runAction('sync_now');
+            await h.flush();
+            assert.strictEqual(inj.by('save_config').length, 1, 'a second click must not start a second save');
+            assert.strictEqual(inj.by('dispatch_action').length, 0);
+            inj.reply(inj.pending('save_config')[0], { ok: true, config: inj.config({ interval: 7 }) });
+            await h.flush();
+
+            // 2. Preview.
+            const preview = inj.pending('dispatch_action')[0];
+            assert.deepStrictEqual(preview.payload, { action: 'preview_prune', params: {} });
+            assert.strictEqual(st.busyAction, true);
+            inj.reply(preview, {
+              ok: true,
+              result: { stats: { would_prune: 2, would_keep: 5, protected: 1, total_alive: 7, reasons: { min_steps: 2 } } },
+            });
+            await h.flush();
+
+            // 3. Confirmation, then the real prune, still under the same lock.
+            assert.strictEqual(inj.confirms.length, 1);
+            assert.ok(inj.confirms[0].includes('min_steps: 2'), inj.confirms[0]);
+            assert.strictEqual(st.busyAction, true, 'the lock is not dropped between preview and execution');
+            const exec = inj.pending('dispatch_action')[0];
+            assert.strictEqual(exec.payload.action, 'prune_filtered');
+            inj.api.runAction('sync_now');
+            await h.flush();
+            assert.strictEqual(inj.by('dispatch_action').length, 2, 'nothing else may start during the prune');
+            inj.reply(exec, { ok: true, result: { message: 'pruned 2' } });
+            await h.flush();
+            assert.ok(st.toastMsg.includes('pruned 2'), st.toastMsg);
+
+            // 4. The follow-up refresh.
+            inj.reply(inj.pending('get_state')[0], inj.state({ config: inj.config({ interval: 7 }) }));
+            await h.flush();
+            inj.reply(inj.pending('get_imported')[0], h.clone(h.fixture.imported));
+            await prune;
+            assert.strictEqual(st.busyAction, false, 'the lock is released at the end');
+        """,
+        "prune_that_stops_early_releases_the_lock": r"""
+            const inj = h.loadInjector();
+            await inj.openTab();
+            const st = inj.api.state;
+            const stats = (n) => ({ would_prune: n, would_keep: 3 - n, protected: 0, total_alive: 3 });
+
+            // Nothing to prune.
+            let run = inj.api.runTwoStepPrune(true);
+            await h.flush();
+            const preview = inj.pending('dispatch_action')[0];
+            assert.deepStrictEqual(preview.payload, { action: 'preview_prune', params: { remove_all: true } });
+            inj.reply(preview, { ok: true, result: { stats: stats(0) } });
+            await run;
+            assert.strictEqual(inj.confirms.length, 0);
+            assert.strictEqual(st.busyAction, false);
+
+            // Declined at the confirmation.
+            inj.win.confirmAnswer = false;
+            run = inj.api.runTwoStepPrune(true);
+            await h.flush();
+            inj.reply(inj.pending('dispatch_action')[0], { ok: true, result: { stats: stats(3) } });
+            await run;
+            assert.strictEqual(inj.confirms.length, 1);
+            assert.strictEqual(inj.by('dispatch_action').length, 2, 'declining must not execute anything');
+            assert.strictEqual(st.busyAction, false);
+
+            // Preview refused.
+            run = inj.api.runTwoStepPrune(true);
+            await h.flush();
+            inj.reply(inj.pending('dispatch_action')[0], { ok: false, error: 'nope' }, { ok: false, status: 500 });
+            await run;
+            assert.ok(st.toastMsg.includes('nope'), st.toastMsg);
+            assert.strictEqual(st.busyAction, false);
+            assert.strictEqual(inj.by('get_state').length, 0, 'nothing ran, so nothing is reloaded');
+        """,
+        "apply_existing_saves_under_the_lock_and_stops_when_the_save_fails": r"""
+            const inj = h.loadInjector();
+            await inj.openTab();
+            const st = inj.api.state;
+            st.draft.interval = 7;
+            const run = inj.api.runAction('apply_existing');
+            await h.flush();
+            assert.strictEqual(st.busyAction, true, 'the lock is taken before the implicit save');
+            inj.reply(inj.pending('save_config')[0], { ok: false, error: 'read-only' }, { ok: false, status: 500 });
+            await h.flush();
+            assert.strictEqual(inj.by('dispatch_action').length, 0, 'a failed save must not be followed by the action');
+            assert.strictEqual(st.busyAction, false);
+            inj.reply(inj.pending('get_state')[0], inj.state());
+            await h.flush();
+            inj.reply(inj.pending('get_imported')[0], h.clone(h.fixture.imported));
+            await run;
+            assert.strictEqual(st.draft.interval, 7, 'the unsaved edit is kept');
+        """,
+        "reset_is_serialized_with_saves_and_actions": r"""
+            const inj = h.loadInjector();
+            await inj.openTab();
+            const st = inj.api.state;
+            st.draft.interval = 7;
+            const saving = inj.api.saveConfig();
+            await h.flush();
+            inj.api.resetConfig();
+            await h.flush();
+            assert.strictEqual(inj.confirms.length, 0, 'reset must not ask while a save is in flight');
+            assert.strictEqual(inj.by('reset_config').length, 0);
+            inj.reply(inj.pending('save_config')[0], { ok: true, config: inj.config({ interval: 7 }) });
+            await saving;
+
+            const resetting = inj.api.resetConfig();
+            await h.flush();
+            inj.api.resetConfig();
+            st.draft.interval = 8;
+            inj.api.saveConfig();
+            inj.api.runAction('sync_now');
+            await h.flush();
+            assert.strictEqual(inj.by('reset_config').length, 1, 'one reset at a time');
+            assert.strictEqual(inj.by('save_config').length, 1, 'no save during a reset');
+            assert.strictEqual(inj.by('dispatch_action').length, 0, 'no action during a reset');
+            inj.reply(inj.pending('reset_config')[0], { ok: true, config: inj.config() });
+            await resetting;
+            assert.strictEqual(st.saving, false);
+            assert.strictEqual(st.draft.interval, 3);
+        """,
+        "save_button_is_usable_again_after_a_failed_save": r"""
+            const inj = h.loadInjector();
+            await inj.openTab({ pane: true });
+            const st = inj.api.state;
+            st.draft.interval = 7;
+            inj.api.renderPane();
+            const [save] = inj.buttons(inj.api.t('saveApply'));
+            assert.strictEqual(save.disabled, false);
+            save.dispatch('click');
+            await h.flush();
+            assert.strictEqual(inj.pending('save_config').length, 1, 'the Save button saves');
+            inj.reply(inj.pending('save_config')[0], { ok: false, error: 'read-only' }, { ok: false, status: 500 });
+            await h.flush();
+            assert.ok(st.toastMsg.includes('read-only'), st.toastMsg);
+            const [again] = inj.buttons(inj.api.t('saveApply'));
+            assert.ok(again, 'the draft is still dirty, so the save bar is still there');
+            assert.strictEqual(again.disabled, false, 'the Save button must not stay disabled after a failed save');
+        """,
+        "action_in_flight_at_disposal_schedules_nothing_afterwards": r"""
+            const inj = h.loadInjector();
+            await inj.openTab();
+            const st = inj.api.state;
+            st.draft.interval = 7;
+            inj.api.runAction('sync_now');
+            await h.flush();
+            assert.strictEqual(inj.pending('dispatch_action').length, 1);
+            const callsBefore = inj.calls.length;
+
+            inj.win.__cliSyncModalCleanup();
+            await h.flush();
+            assert.strictEqual(inj.calls.length, callsBefore, 'no bridge call may follow the cleanup');
+            assert.strictEqual(inj.timers.count(), 0, 'no timer may be created by replies that arrive after the cleanup');
+            assert.strictEqual(st.busyAction, false);
         """,
     }
 
