@@ -1926,13 +1926,15 @@ def clone_or_update_conversation(
     force_title: Optional[str] = None,
     is_new_import: bool = True,
     extra_src_brain: Optional[Path] = None,
+    prev_steps: Optional[int] = None,
 ) -> Tuple[str, str, Optional[str], int, int]:
     """Write or atomically update cloned conversation in App dir.
 
     A new clone becomes visible to the App only when its database appears, so that is the last
     step; any failure before it removes everything written for the new id. An in-place update
     reads all it needs first. Once its database is replaced the update counts as done, because
-    raising then would leave the App copy ahead of the import map.
+    raising then would leave the App copy ahead of the import map. `prev_steps` is the recorded
+    step count of the copy being updated; AppCopyChangedError means it was left untouched.
 
     Returns `(app_uuid, trajectory_id, effective_title, app_db_mtime_ns, max_ts_sec)`.
     """
@@ -2060,6 +2062,7 @@ def clone_or_update_conversation(
                         break
 
             con.commit()
+            new_steps = int(con.execute("SELECT COUNT(*) FROM steps").fetchone()[0])
         finally:
             con.close()
 
@@ -2131,6 +2134,11 @@ def clone_or_update_conversation(
 
         if is_new_clone:
             write_side_files()
+        elif final_db.exists():
+            known_steps = new_steps if prev_steps is None else prev_steps
+            reason = _why_not_replace(app_dir, app_uuid, known_steps, new_steps=new_steps)
+            if reason:
+                raise AppCopyChangedError(reason)
         _replace_app_db(tmp_db, final_db)
         replaced = True
         if not is_new_clone:
@@ -2256,8 +2264,80 @@ def resolve_source_last_modified_sec(src_db: Path, fallback_mtime_ns: int = 0) -
 
 
 def _app_clone_diverged(app_steps: Optional[int], prev_steps: int) -> bool:
-    """True when the App copy may hold user content; an unknown step count counts as yes."""
-    return app_steps is None or app_steps > prev_steps
+    """True when the App copy may hold user content; an unknown step count counts as yes.
+
+    Fewer steps than the sync wrote count, too: the user may have gone back and continued there.
+    """
+    return app_steps is None or app_steps != prev_steps
+
+
+def _why_not_replace(
+    app_dir: Path,
+    app_uuid: str,
+    known_steps: int,
+    *,
+    new_steps: Optional[int] = None,
+    count_steps: Callable[[Path], Optional[int]] = count_steps_readonly,
+) -> Optional[str]:
+    """Return why an App copy must not be deleted or overwritten right now, or None.
+
+    Every path that deletes or replaces a copy asks this immediately before it does so: reading
+    and cloning take time, and the user may open the conversation and type meanwhile.
+    `known_steps` is what the sync itself wrote, `new_steps` what would take its place.
+    Fails closed: whatever cannot be verified is kept.
+    """
+    if is_conversation_locked(app_dir / "presence", app_uuid):
+        return "locked"
+    app_steps = count_steps(app_dir / "conversations" / f"{app_uuid}.db")
+    if app_steps is None:
+        return "unreadable"
+    if _app_clone_diverged(app_steps, known_steps):
+        return "diverged"
+    if new_steps is not None and new_steps < app_steps:
+        return "source_incomplete"
+    return None
+
+
+class AppCopyChangedError(RuntimeError):
+    """The App copy must not be overwritten (see `_why_not_replace`); nothing was changed."""
+
+
+def _count_steps_checked(db_path: Path) -> Optional[int]:
+    """Count the steps of a database that also passes SQLite's structure check, else None."""
+    try:
+        steps, verdict = _query_sqlite(
+            db_path,
+            lambda con: (
+                con.execute("SELECT COUNT(*) FROM steps").fetchone()[0],
+                con.execute("PRAGMA quick_check(1)").fetchone()[0],
+            ),
+            prefix="agy_chk_",
+        )
+    except Exception:
+        return None
+    return int(steps) if verdict == "ok" else None
+
+
+def _has_own_artifacts(app_brain: Path, cli_brain: Path) -> bool:
+    """True when the App copy has an artifact that is newer than the CLI's or missing there.
+
+    Hidden files and folders and the App's own `*.metadata.json` / `*.resolved*` side files do
+    not count: the App may write those by itself.
+    """
+    unreadable: List[OSError] = []
+    for root, dirs, files in os.walk(app_brain, onerror=unreadable.append):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in files:
+            if name.startswith(".") or name.endswith(".metadata.json") or ".resolved" in name:
+                continue
+            path = Path(root) / name
+            try:
+                original = cli_brain / path.relative_to(app_brain)
+                if path.stat().st_mtime_ns > original.stat().st_mtime_ns:
+                    return True
+            except OSError:
+                return True
+    return any(not isinstance(exc, FileNotFoundError) for exc in unreadable)
 
 
 def _detect_protected_reason(
@@ -2267,21 +2347,27 @@ def _detect_protected_reason(
     *,
     src_db: Path,
     count_steps: Callable[[Path], Optional[int]] = count_steps_readonly,
+    final: bool = False,
 ) -> Optional[str]:
     """Return why an App clone must not be removed, or None when removing it loses nothing.
 
-    Fails closed: whatever cannot be verified is protected. A clone whose CLI source is gone
-    is the last copy of that conversation.
+    On top of `_why_not_replace`, the CLI source has to be able to take the copy's place: a
+    clone whose source is gone, damaged or shorter is the last copy of that conversation, and
+    artifacts edited in the App exist nowhere else. With
+    `final=True` (right before the removal) the whole structure of the source is checked.
     """
     if not src_db.exists():
         return "source_missing"
-    if is_conversation_locked(app_dir / "presence", app_uuid):
-        return "locked"
-    app_steps = count_steps(app_dir / "conversations" / f"{app_uuid}.db")
-    if app_steps is None:
-        return "unreadable"
-    if _app_clone_diverged(app_steps, _record_int(rec, "steps")):
-        return "diverged"
+    src_steps = _count_steps_checked(src_db) if final else count_steps(src_db)
+    if src_steps is None:
+        return "source_unreadable"
+    reason = _why_not_replace(
+        app_dir, app_uuid, _record_int(rec, "steps"), new_steps=src_steps, count_steps=count_steps
+    )
+    if reason is not None:
+        return reason
+    if _has_own_artifacts(app_dir / "brain" / app_uuid, src_db.parent.parent / "brain" / src_db.stem):
+        return "artifacts_changed"
     ann_path = app_dir / "annotations" / f"{app_uuid}.pbtxt"
     try:
         _read_text_prefix(ann_path, max_bytes=1)
@@ -2325,14 +2411,6 @@ def _remove_app_clone(app_dir: Path, app_uuid: str, *, ls_available: bool) -> Tu
     if brain_dir.exists():
         shutil.rmtree(brain_dir, ignore_errors=True)
     return (not app_db.exists()), hot_deleted
-
-
-def _is_app_copy_unchanged(app_dir: Path, app_uuid: str, rec: Dict[str, Any]) -> bool:
-    """Check again right before an old copy is deleted: staging takes time, the user may type."""
-    app_db = app_dir / "conversations" / f"{app_uuid}.db"
-    return not is_conversation_locked(app_dir / "presence", app_uuid) and not _app_clone_diverged(
-        count_steps_readonly(app_db), _record_int(rec, "steps")
-    )
 
 
 def evaluate_prune_candidates(
@@ -2581,6 +2659,16 @@ def _run_batch_action(
             app_uuid = _record_app_uuid(rec)
             if not app_uuid or not isinstance(rec, dict):
                 continue
+            if not include_protected and _detect_protected_reason(
+                app_dir,
+                app_uuid,
+                rec,
+                src_db=cli_dir / "conversations" / f"{old_uuid}.db",
+                final=True,
+            ):
+                p_stats["protected"] += 1
+                p_stats["kept"] += 1
+                continue
             ok, hot_del = _remove_app_clone(app_dir, app_uuid, ls_available=ls_available)
             if ok:
                 p_stats["removed"] += 1
@@ -2806,6 +2894,7 @@ def _run_batch_action(
                         force_title=preserved_rpc.get("title") or rec.get("title") or None,
                         is_new_import=False,
                         extra_src_brain=old_brain_dir if use_hot_replace else None,
+                        prev_steps=_record_int(rec, "steps"),
                     )
 
                     if new_app_uuid != app_uuid:
@@ -2839,7 +2928,9 @@ def _run_batch_action(
                         _remove_app_clone(app_dir, new_app_uuid, ls_available=False)
                         stats["errors"] += 1
                         continue
-                    if use_hot_replace and not _is_app_copy_unchanged(app_dir, app_uuid, rec):
+                    if use_hot_replace and _why_not_replace(
+                        app_dir, app_uuid, _record_int(rec, "steps"), new_steps=copied_steps or 0
+                    ):
                         _remove_app_clone(app_dir, new_app_uuid, ls_available=True)
                         stats["skipped_diverged"] += 1
                         continue
@@ -2937,6 +3028,9 @@ def _run_batch_action(
                     stats["updated"] += 1
                 else:
                     stats["skipped_unchanged"] += 1
+        except AppCopyChangedError as e:
+            stats["skipped_diverged"] += 1
+            print(f"[WARN] Kept App copy {app_uuid[:8]}.. as it is ({e}).", flush=True)
         except Exception as e:
             stats["errors"] += 1
             print(f"[WARN] Batch action '{action}' failed for {old_uuid[:8]}..: {e}", flush=True)
@@ -3088,7 +3182,7 @@ class _ImportCap:
         """Check again right before deleting: importing takes time and the user may have typed."""
         rec = self._map.get(old_uuid)
         return rec is not None and not _detect_protected_reason(
-            self._app_dir, _record_app_uuid(rec), rec, src_db=self._cli_convs / f"{old_uuid}.db"
+            self._app_dir, _record_app_uuid(rec), rec, src_db=self._cli_convs / f"{old_uuid}.db", final=True
         )
 
     def add(self, old_uuid: str, ts_sec: int) -> None:
@@ -3518,7 +3612,12 @@ def run_sync_pass(
                     force_title=preserved_rpc.get("title") or None,
                     is_new_import=not is_update,
                     extra_src_brain=old_brain_dir,
+                    prev_steps=_record_int(existing, "steps") if existing else None,
                 )
+            except AppCopyChangedError as e:
+                stats["skipped_diverged"] += 1
+                print(f"[WARN] Kept App copy {old_app_uuid[:8]}.. as it is ({e}).", flush=True)
+                continue
             except Exception as e:
                 stats["errors"] += 1
                 print(f"[WARN] Failed syncing {old_uuid[:8]}..: {e}", flush=True)
@@ -3551,14 +3650,16 @@ def run_sync_pass(
                         pending_hot_reload[app_uuid] = rpc_ann
 
             if use_hot_replace and existing and old_app_uuid:
-                changed_in_app = hot_replace_ok and not _is_app_copy_unchanged(app_dir, old_app_uuid, existing)
+                changed_in_app = hot_replace_ok and _why_not_replace(
+                    app_dir, old_app_uuid, _record_int(existing, "steps"), new_steps=copied_steps or 0
+                )
                 if not hot_replace_ok or changed_in_app:
                     # Roll back the staged clone so the existing App UUID stays, without duplicates
                     _remove_app_clone(app_dir, app_uuid, ls_available=hot_replace_ok)
                     if pending_hot_reload is not None:
                         pending_hot_reload.pop(app_uuid, None)
                     stats["skipped_diverged" if changed_in_app else "errors"] += 1
-                    why = "continued in the App meanwhile" if changed_in_app else hr_note.strip()
+                    why = f"App copy is {changed_in_app}" if changed_in_app else hr_note.strip()
                     print(
                         f"[WARN] Hot-replace aborted for {old_uuid[:8]}.. ({why}); keeping existing copy.",
                         flush=True,

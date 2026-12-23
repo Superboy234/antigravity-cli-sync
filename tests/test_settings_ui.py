@@ -693,13 +693,13 @@ class V12FeaturesTests(unittest.TestCase):
                     "sort_to_bottom": True,
                     "source_mtime_ns": 1796700000 * 1_000_000_000,
                     "interaction_mode": 1,
-                    "steps": 3,
+                    "steps": 2,
                 },
                 "cli-3": {
                     "app_uuid": "app-normal",
                     "sort_to_bottom": False,
                     "interaction_mode": 1,
-                    "steps": 3,
+                    "steps": 2,
                 },
             }
             map_path.write_text(json.dumps(map_payload), encoding="utf-8")
