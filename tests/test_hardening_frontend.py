@@ -6,6 +6,10 @@ fresh Node ``vm`` context backed by a tiny hand-written DOM stub (zero npm packa
 with manual timers and a deferred ``fetch`` / CDP binding so races are deterministic
 instead of timing dependent. Tests that need Node are skipped when ``node`` is not on
 PATH; the pure-Python static audits always run.
+
+Scenario tests are declared as ``SCENARIOS = {name: javascript}`` on a
+``NodeScenarioTestCase`` subclass; each entry becomes the test method ``test_<name>``.
+The JavaScript is the body of ``async (h, assert) => { ... }`` and fails by throwing.
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -29,14 +33,14 @@ if str(SCRIPTS_DIR) not in sys.path:
 import settings_ui  # noqa: E402
 
 NODE_BIN = shutil.which("node")
-NODE_TIMEOUT_SEC = 120
+NODE_TIMEOUT_SEC = 300
 
 UI_SCRIPTS = ("app.js", "settings_modal_injector.js", "preload_fallback.js")
 UI_ASSETS = UI_SCRIPTS + ("index.html", "styles.css")
 
 # --------------------------------------------------------------------------------------
 # Node harness: DOM stub + manual timers + deferred fetch / CDP binding.
-# A scenario is the body of `async (h) => { ... }` and fails by throwing.
+# argv: <ui dir> <input.json: {fixture, scenarios}> <results.json: {name: null | error}>
 # --------------------------------------------------------------------------------------
 HARNESS_JS = r"""
 'use strict';
@@ -46,12 +50,10 @@ const vm = require('vm');
 const assert = require('assert');
 
 const UI_DIR = process.argv[2];
-const FIXTURE = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
-
-process.on('unhandledRejection', (err) => {
-  console.error('unhandledRejection:', err && err.stack ? err.stack : err);
-  process.exit(1);
-});
+const INPUT = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const RESULTS_PATH = process.argv[4];
+const FIXTURE = INPUT.fixture;
+const SCENARIO_TIMEOUT_MS = 60000;
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
 
@@ -314,8 +316,8 @@ function makeFetch() {
     return d.promise;
   };
   fn.calls = calls;
-  fn.by = (method, pathPrefix) =>
-    calls.filter((c) => c.method === method && c.path.startsWith(pathPrefix));
+  fn.by = (method, path) => calls.filter((c) => c.method === method && c.path === path);
+  fn.pending = (method, path) => fn.by(method, path).filter((c) => !c.settled);
   return fn;
 }
 
@@ -421,6 +423,10 @@ async function loadApp({ boot = true } = {}) {
     api: win.__appTest,
     el: (id) => doc.getElementById(id),
     toast: () => doc.getElementById('toast').textContent,
+    pending: (method, path) => fetchStub.pending(method, path),
+    // Fresh `/api/state` payload / config with the given top-level overrides.
+    state: (overrides = {}) => Object.assign(clone(FIXTURE.state), overrides),
+    config: (overrides = {}) => Object.assign(clone(FIXTURE.state.config), overrides),
     pollIds: () => timers.ids((t) => t.kind === 'interval'),
     firePoll() {
       const ids = env.pollIds();
@@ -502,31 +508,61 @@ function loadInjector({ binding = true } = {}) {
     confirms,
     api: win.__injTest,
     by: (method) => calls.filter((c) => c.method === method),
+    pending: (method) => calls.filter((c) => c.method === method && !c.replied),
+    state: (overrides = {}) => Object.assign(clone(FIXTURE.state), overrides),
+    config: (overrides = {}) => Object.assign(clone(FIXTURE.state.config), overrides),
     reply(call, data, { ok = true, status = 200 } = {}) {
+      call.replied = true;
       win.__cliSyncBridgeReply({ id: call.id, ok, status, data });
     },
   };
   return env;
 }
 
-async function main(scenario) {
-  try {
-    await scenario({
-      assert,
-      clone,
-      flush,
-      deferred,
-      fixture: FIXTURE,
-      loadPreload,
-      loadApp,
-      loadInjector,
-    });
-  } catch (err) {
+const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+
+// Every scenario runs in this one process, each against freshly loaded scripts.
+async function runAll() {
+  const results = {};
+  const stray = [];
+  process.on('unhandledRejection', (err) => {
+    stray.push(`unhandled rejection: ${err && err.stack ? err.stack : err}`);
+  });
+  const helpers = { clone, flush, deferred, fixture: FIXTURE, loadPreload, loadApp, loadInjector };
+  for (const [name, body] of Object.entries(INPUT.scenarios)) {
+    stray.length = 0;
+    let error = null;
+    let watchdog = null;
+    try {
+      const run = new AsyncFunction('h', 'assert', `${body}\n//# sourceURL=scenario_${name}.js`);
+      await Promise.race([
+        run(helpers, assert),
+        new Promise((_resolve, reject) => {
+          watchdog = setTimeout(
+            () => reject(new Error(`scenario did not finish within ${SCENARIO_TIMEOUT_MS} ms`)),
+            SCENARIO_TIMEOUT_MS
+          );
+        }),
+      ]);
+      await flush();
+    } catch (err) {
+      error = err && err.stack ? String(err.stack) : String(err);
+    } finally {
+      clearTimeout(watchdog);
+    }
+    if (!error && stray.length) error = stray.join('\n');
+    results[name] = error;
+  }
+  fs.writeFileSync(RESULTS_PATH, JSON.stringify(results));
+}
+
+runAll().then(
+  () => process.exit(0),
+  (err) => {
     console.error(err && err.stack ? err.stack : err);
     process.exit(1);
   }
-  process.exit(0);
-}
+);
 """
 
 
@@ -548,40 +584,72 @@ def _build_fixture() -> Dict[str, Any]:
     return {"state": state, "imported": imported}
 
 
-class NodeScenarioTestCase(unittest.TestCase):
-    """Runs a JavaScript scenario against the shipped ui/*.js inside the Node harness."""
+_FIXTURE_CACHE: Optional[Dict[str, Any]] = None
 
-    _fixture: Optional[Dict[str, Any]] = None
+
+def _fixture() -> Dict[str, Any]:
+    global _FIXTURE_CACHE
+    if _FIXTURE_CACHE is None:
+        _FIXTURE_CACHE = _build_fixture()
+    return _FIXTURE_CACHE
+
+
+def _run_node_scenarios(scenarios: Dict[str, str]) -> Dict[str, Optional[str]]:
+    """Run every scenario in one Node process; returns {name: None | failure text}."""
+    assert NODE_BIN is not None
+    with tempfile.TemporaryDirectory(prefix="agy_fe_node_") as tmp:
+        harness = Path(tmp) / "harness.js"
+        payload = Path(tmp) / "input.json"
+        results = Path(tmp) / "results.json"
+        harness.write_text(HARNESS_JS, encoding="utf-8")
+        payload.write_text(json.dumps({"fixture": _fixture(), "scenarios": scenarios}), encoding="utf-8")
+        proc = subprocess.run(
+            [NODE_BIN, str(harness), str(UI_DIR), str(payload), str(results)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=NODE_TIMEOUT_SEC,
+            check=False,
+        )
+        if proc.returncode != 0 or not results.exists():
+            raise AssertionError(f"node harness failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}")
+        return json.loads(results.read_text(encoding="utf-8"))
+
+
+def _scenario_test(name: str) -> Callable[["NodeScenarioTestCase"], None]:
+    def test(self: "NodeScenarioTestCase") -> None:
+        outcome = (self._results or {}).get(name, "scenario did not run")
+        if outcome is not None:
+            self.fail(f"scenario {name!r} failed:\n{outcome}")
+
+    test.__name__ = f"test_{name}"
+    return test
+
+
+class NodeScenarioTestCase(unittest.TestCase):
+    """Runs JavaScript scenarios against the shipped ui/*.js inside the Node harness.
+
+    Every SCENARIOS entry becomes a test method `test_<name>`. All scenarios of a class
+    share one Node process (one spawn per class keeps the suite fast), but each loads
+    the scripts into its own fresh vm context, so they cannot influence each other.
+    """
+
+    SCENARIOS: Dict[str, str] = {}
+    _results: Optional[Dict[str, Optional[str]]] = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        cls._results = None
+        for name in cls.SCENARIOS:
+            setattr(cls, f"test_{name}", _scenario_test(name))
 
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
         if NODE_BIN is None:
             raise unittest.SkipTest("node is not available on PATH")
-        if NodeScenarioTestCase._fixture is None:
-            NodeScenarioTestCase._fixture = _build_fixture()
-
-    def run_scenario(self, scenario_js: str) -> None:
-        assert NODE_BIN is not None
-        with tempfile.TemporaryDirectory(prefix="agy_fe_node_") as tmp:
-            script = Path(tmp) / "scenario.js"
-            fixture = Path(tmp) / "fixture.json"
-            script.write_text(
-                HARNESS_JS + "\nmain(async (h) => {\nconst { assert } = h;\n" + scenario_js + "\n});\n",
-                encoding="utf-8",
-            )
-            fixture.write_text(json.dumps(self._fixture), encoding="utf-8")
-            proc = subprocess.run(
-                [NODE_BIN, str(script), str(UI_DIR), str(fixture)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=NODE_TIMEOUT_SEC,
-                check=False,
-            )
-        if proc.returncode != 0:
-            self.fail(f"scenario failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}")
+        cls._results = _run_node_scenarios(cls.SCENARIOS)
 
 
 class FrontendSyntaxAndStaticAuditTests(unittest.TestCase):
@@ -635,9 +703,8 @@ class FrontendSyntaxAndStaticAuditTests(unittest.TestCase):
 class HarnessSmokeTests(NodeScenarioTestCase):
     """The harness itself must load the shipped scripts faithfully."""
 
-    def test_settings_page_boots_and_arms_one_status_poll(self) -> None:
-        self.run_scenario(
-            r"""
+    SCENARIOS = {
+        "settings_page_boots_and_arms_one_status_poll": r"""
             const app = await h.loadApp();
             assert.deepStrictEqual(
               h.clone(app.api.appState.serverConfig),
@@ -648,12 +715,8 @@ class HarnessSmokeTests(NodeScenarioTestCase):
             assert.strictEqual(app.pollIds().length, 1, 'exactly one status poll interval');
             assert.strictEqual(app.timers.live.get(app.pollIds()[0]).delay, 5000);
             assert.strictEqual(app.fetch.calls.length, 0, 'idle after boot');
-            """
-        )
-
-    def test_modal_injector_boots_without_a_settings_dialog(self) -> None:
-        self.run_scenario(
-            r"""
+        """,
+        "modal_injector_boots_without_a_settings_dialog": r"""
             const inj = h.loadInjector();
             assert.strictEqual(typeof inj.win.__cliSyncModalCleanup, 'function');
             assert.strictEqual(typeof inj.win.__cliSyncBridgeReply, 'function');
@@ -666,16 +729,15 @@ class HarnessSmokeTests(NodeScenarioTestCase):
             assert.strictEqual(inj.observers.filter((o) => o.connected).length, 1, 'root observer attached');
             inj.win.__cliSyncModalCleanup();
             assert.strictEqual(inj.win.__cliSyncModalCleanup, undefined);
-            """
-        )
+        """,
+    }
 
 
 class PreloadThemeMessageTests(NodeScenarioTestCase):
     """ui/preload_fallback.js applies host theme variables from `message` events."""
 
-    def test_theme_message_from_a_foreign_or_missing_source_is_ignored(self) -> None:
-        self.run_scenario(
-            r"""
+    SCENARIOS = {
+        "theme_message_from_a_foreign_or_missing_source_is_ignored": r"""
             const page = h.loadPreload({ framed: true });
             const msg = (vars) => ({ type: 'theme-change', payload: { cssVariables: vars } });
 
@@ -688,12 +750,8 @@ class PreloadThemeMessageTests(NodeScenarioTestCase):
 
             page.post(page.parent, msg({ '--background': '#111111' }));
             assert.strictEqual(page.props.get('--background'), '#111111', 'the embedding host is trusted');
-            """
-        )
-
-    def test_top_level_page_still_accepts_messages_from_itself(self) -> None:
-        self.run_scenario(
-            r"""
+        """,
+        "top_level_page_still_accepts_messages_from_itself": r"""
             const page = h.loadPreload({ framed: false });
             assert.strictEqual(page.parent, page.self, 'a top-level window is its own parent');
             page.post(page.self, { type: 'theme-change', payload: { cssVariables: { '--foreground': '#eeeeee' } } });
@@ -701,12 +759,8 @@ class PreloadThemeMessageTests(NodeScenarioTestCase):
 
             page.post({ name: 'opener-or-popup' }, { type: 'theme-change', payload: { cssVariables: { '--foreground': '#000000' } } });
             assert.strictEqual(page.props.get('--foreground'), '#eeeeee', 'other windows stay untrusted');
-            """
-        )
-
-    def test_theme_message_only_applies_well_formed_custom_properties(self) -> None:
-        self.run_scenario(
-            r"""
+        """,
+        "theme_message_only_applies_well_formed_custom_properties": r"""
             const page = h.loadPreload({ framed: true });
             const vars = {
               '--ok': '#123456',
@@ -726,12 +780,8 @@ class PreloadThemeMessageTests(NodeScenarioTestCase):
               ['--also_ok-2', '--max-length-value', '--ok'],
               'only --name tokens with short string values may reach the style attribute'
             );
-            """
-        )
-
-    def test_theme_message_applies_a_bounded_number_of_variables(self) -> None:
-        self.run_scenario(
-            r"""
+        """,
+        "theme_message_applies_a_bounded_number_of_variables": r"""
             const page = h.loadPreload({ framed: true });
             const vars = {};
             for (let i = 0; i < 400; i += 1) vars[`--v${i}`] = String(i);
@@ -739,12 +789,8 @@ class PreloadThemeMessageTests(NodeScenarioTestCase):
             assert.strictEqual(page.props.size, 256, 'at most 256 variables per message');
             assert.strictEqual(page.props.get('--v0'), '0');
             assert.strictEqual(page.props.has('--v399'), false);
-            """
-        )
-
-    def test_malformed_theme_payloads_are_ignored_without_throwing(self) -> None:
-        self.run_scenario(
-            r"""
+        """,
+        "malformed_theme_payloads_are_ignored_without_throwing": r"""
             const page = h.loadPreload({ framed: true });
             for (const data of [null, undefined, 'theme-change', 42, {}, { type: 'theme-change' },
                                 { type: 'theme-change', payload: null },
@@ -754,8 +800,8 @@ class PreloadThemeMessageTests(NodeScenarioTestCase):
             }
             assert.strictEqual(page.props.size, 0);
             assert.strictEqual(typeof page.win.sidecar.fetch, 'function', 'fallback bridge stays installed');
-            """
-        )
+        """,
+    }
 
 
 if __name__ == "__main__":
