@@ -110,17 +110,17 @@ class RepeatedPassCostTest(_Case):
     def counted_sync(self) -> Dict[str, int]:
         """One pass; `self.opened` lists every database it opened or copied."""
         self.opened = []
-        real_connect, real_copy = sqlite3.connect, shutil.copy2
+        real_connect, real_copy = sqlite3.connect, shutil.copyfile
 
         def connect(target: Any, *a: Any, **k: Any) -> Any:
             self.opened.append(str(target))
             return real_connect(target, *a, **k)
 
-        def copy2(src: Any, dst: Any, *a: Any, **k: Any) -> Any:
+        def copyfile(src: Any, dst: Any, *a: Any, **k: Any) -> Any:
             self.opened.append(str(src))
             return real_copy(src, dst, *a, **k)
 
-        with mock.patch.object(sqlite3, "connect", connect), mock.patch.object(shutil, "copy2", copy2):
+        with mock.patch.object(sqlite3, "connect", connect), mock.patch.object(shutil, "copyfile", copyfile):
             return self.sync(cache=self.cache)
 
     def test_second_unchanged_pass_opens_no_database(self) -> None:
@@ -170,7 +170,7 @@ class RepeatedPassCostTest(_Case):
         con.execute("PRAGMA journal_mode=WAL")
         con.close()
         before = sorted(p.name for p in db.parent.iterdir())
-        with mock.patch.object(shutil, "copy2", side_effect=AssertionError("copied")):
+        with mock.patch.object(shutil, "copyfile", side_effect=AssertionError("copied")):
             self.assertEqual(sync_mod.inspect_conv_db(db)[0], 2)
             self.assertEqual(sync_mod.count_steps_readonly(db), 2)
             self.assertGreater(sync_mod.read_db_max_timestamp(db), 0)

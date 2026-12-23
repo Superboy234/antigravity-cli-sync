@@ -75,6 +75,8 @@ MAX_PBTXT_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_IMPORT_MAP_BYTES = 32 * 1024 * 1024  # 32 MiB
 MAX_RPC_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_PREVIEW_CHARS = 512
+SQLITE_BACKUP_SECONDS = 2.0  # longest wait for a locked source, per attempt
+_SQLITE_BUSY, _SQLITE_LOCKED = 5, 6  # sqlite3 exports these only since Python 3.11
 
 SECONDS_PER_YEAR = 365 * 86400
 MIN_SORT_YEARS = 1
@@ -1466,10 +1468,17 @@ def _sqlite_source_signature(db_path: Path) -> Tuple[Optional[Tuple[int, int]], 
 
 def _remove_sqlite_files(db_path: Path) -> None:
     for suffix in ("", "-wal", "-shm", "-journal"):
+        path = str(db_path) + suffix
         try:
-            os.unlink(str(db_path) + suffix)
-        except OSError:
+            os.unlink(path)
+        except FileNotFoundError:
             pass
+        except OSError:
+            try:
+                os.chmod(path, 0o600)  # Windows does not delete read-only files
+                os.unlink(path)
+            except OSError:
+                pass
 
 
 @contextlib.contextmanager
@@ -1498,9 +1507,10 @@ def _copy_sqlite_stable(src_db: Path, dst_db: Path, *, attempts: int = 3) -> Non
         before = _sqlite_source_signature(src_db)
         _remove_sqlite_files(dst_db)
         if before[2] is None:  # no hot rollback journal
-            shutil.copy2(src_db, dst_db)
+            # Content only: the copy of a read-only source must stay writable and deletable
+            shutil.copyfile(src_db, dst_db)
             if before[1] is not None and before[1][1] > 0:
-                shutil.copy2(src_wal, Path(str(dst_db) + "-wal"))
+                shutil.copyfile(src_wal, Path(str(dst_db) + "-wal"))
             if _sqlite_source_signature(src_db) == before:
                 return
         time.sleep(0.02 * (attempt + 1))
@@ -1555,30 +1565,35 @@ def _query_sqlite(
 def sqlite_safe_backup(src_db: Path, dst_db: Path) -> None:
     """Write a consistent snapshot of `src_db` to `dst_db` without modifying the source directory.
 
-    Idle source (no `-wal` content, no journal): a verified plain file copy. Opening an idle
-    WAL-mode database read-only makes SQLite create `-wal` / `-shm` next to it and leave them
-    behind, which the sync would then mistake for an active session.
-    Active source (WAL frames present): the SQLite Online Backup API on a read-only connection,
-    in a single step so concurrent commits cannot restart it. `database is locked` is retried;
-    the verified file copy is the last resort.
+    A verified plain copy of the file and its WAL comes first. Opening the source through SQLite
+    has side effects even read-only: an idle WAL database gets `-wal` / `-shm` files that stay
+    behind, and if the CLI closes its database while we are the last reader, its final steps
+    remain in the WAL instead of being checkpointed.
+    Only a source that keeps changing (or has a rollback journal) is read with the Online Backup
+    API, in a single step so concurrent commits cannot restart it, and with a time limit.
     """
-    sig = _sqlite_source_signature(src_db)
-    if _is_sqlite_idle(sig):
-        try:
-            _copy_sqlite_stable(src_db, dst_db)
-            return
-        except sqlite3.OperationalError:
-            pass  # a writer showed up mid-copy: fall through to the transactional path
+    try:
+        _copy_sqlite_stable(src_db, dst_db)
+        return
+    except sqlite3.OperationalError:
+        pass
 
     last_err: Optional[Exception] = None
-    for attempt in range(3):
+    for attempt in range(2):
         _remove_sqlite_files(dst_db)
+        deadline = time.monotonic() + SQLITE_BACKUP_SECONDS
+
+        def check_deadline(status: int, _remaining: int, _total: int, _deadline: float = deadline) -> None:
+            # Connection.backup() retries a locked source inside the call, forever
+            if status in (_SQLITE_BUSY, _SQLITE_LOCKED) and time.monotonic() >= _deadline:
+                raise sqlite3.OperationalError("database is locked")
+
         try:
-            src = sqlite3.connect(_sqlite_ro_uri(src_db), uri=True, timeout=5.0)
+            src = sqlite3.connect(_sqlite_ro_uri(src_db), uri=True, timeout=0.5)
             try:
                 dst = sqlite3.connect(str(dst_db), timeout=5.0)
                 try:
-                    src.backup(dst)
+                    src.backup(dst, progress=check_deadline, sleep=0.05)
                     dst.commit()
                 finally:
                     dst.close()
@@ -2079,13 +2094,7 @@ def clone_or_update_conversation(
         app_mtime_ns = final_db.stat().st_mtime_ns
     finally:
         if not replaced:
-            for suffix in ("", "-wal", "-shm"):
-                aux = Path(str(tmp_db) + suffix)
-                try:
-                    if aux.exists():
-                        aux.unlink()
-                except OSError:
-                    pass
+            _remove_sqlite_files(tmp_db)
             if is_new_clone:
                 _remove_app_clone(app_dir, app_uuid, ls_available=False)
 

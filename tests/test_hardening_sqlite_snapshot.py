@@ -165,11 +165,11 @@ class StableCopyTest(_Case):
     def test_copy_is_retried_when_the_source_changes_underneath(self) -> None:
         src = self.src_dir / "conv.db"
         _make_wal_db(src, rows=5)
-        real_copy2 = shutil.copy2
+        real_copyfile = shutil.copyfile
         state = {"copies": 0}
 
-        def racing_copy2(a: object, b: object, **kw: object) -> object:
-            result = real_copy2(a, b, **kw)  # type: ignore[arg-type]
+        def racing_copyfile(a: object, b: object, **kw: object) -> object:
+            result = real_copyfile(a, b, **kw)  # type: ignore[arg-type]
             state["copies"] += 1
             if state["copies"] == 1:
                 # A writer commits right after our first copy finished reading.
@@ -185,7 +185,7 @@ class StableCopyTest(_Case):
             return result
 
         dst = self.out_dir / "snap.db"
-        with mock.patch.object(sync_mod.shutil, "copy2", racing_copy2):
+        with mock.patch.object(sync_mod.shutil, "copyfile", racing_copyfile):
             sync_mod._copy_sqlite_stable(src, dst)
         self.assertGreaterEqual(state["copies"], 2)
         self.assertEqual(_count(dst), 45)
@@ -194,16 +194,16 @@ class StableCopyTest(_Case):
     def test_gives_up_cleanly_when_the_source_never_settles(self) -> None:
         src = self.src_dir / "conv.db"
         _make_wal_db(src, rows=5)
-        real_copy2 = shutil.copy2
+        real_copyfile = shutil.copyfile
 
         def always_racing(a: object, b: object, **kw: object) -> object:
-            result = real_copy2(a, b, **kw)  # type: ignore[arg-type]
+            result = real_copyfile(a, b, **kw)  # type: ignore[arg-type]
             with open(src, "ab") as fh:
                 fh.write(b"\0" * 4096)
             return result
 
         dst = self.out_dir / "snap.db"
-        with mock.patch.object(sync_mod.shutil, "copy2", always_racing), mock.patch.object(
+        with mock.patch.object(sync_mod.shutil, "copyfile", always_racing), mock.patch.object(
             sync_mod.time, "sleep", lambda _s: None
         ):
             with self.assertRaises(sqlite3.OperationalError):

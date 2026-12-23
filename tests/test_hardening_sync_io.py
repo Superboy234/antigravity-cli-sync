@@ -62,6 +62,16 @@ class BoundedTextReadTest(_TempDirCase):
         path.write_bytes(b"a\r\nb\n")
         self.assertEqual(sync_mod._read_text_bounded(path, max_bytes=64), "a\r\nb\n")
 
+    @unittest.skipIf(os.name == "nt", "on Windows PermissionError can be a passing sharing violation")
+    def test_permission_error_is_final_on_posix(self) -> None:
+        path = self.root / "denied.txt"
+        path.write_text("payload", encoding="utf-8")
+        with mock.patch("builtins.open", side_effect=PermissionError(13, "denied")) as opened:
+            with self.assertRaises(PermissionError):
+                sync_mod._read_text_bounded(path, max_bytes=64)
+        self.assertEqual(opened.call_count, 1)
+
+    @unittest.skipUnless(os.name == "nt", "sharing violations only exist on Windows")
     def test_retries_transient_permission_errors(self) -> None:
         path = self.root / "locked.txt"
         path.write_text("payload", encoding="utf-8")
