@@ -48,6 +48,8 @@ APP_VERSION = "1.2.0"
 LOOPBACK_HOST = "127.0.0.1"
 DEFAULT_STANDALONE_PORT = 8765
 MAX_REQUEST_BODY_BYTES = 256 * 1024  # 256 KiB
+# The child is killed after this; importing many conversations takes a while, more so on a busy machine
+CLI_FALLBACK_TIMEOUT_SEC = 180
 # Attempts for a file that another process holds for a moment; the pauses double each time.
 SHARING_RETRIES = 8  # up to 0.6 s for reads and renames, 1.3 s for writes
 MAX_CONFIG_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB
@@ -1414,14 +1416,14 @@ class SettingsStore:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=30,
+                timeout=CLI_FALLBACK_TIMEOUT_SEC,
                 check=False,
             )
         except subprocess.TimeoutExpired:
             return {
                 "ok": False,
                 "via": "cli_fallback",
-                "error": "Direct CLI fallback timed out after 30s.",
+                "error": f"Direct CLI fallback timed out after {CLI_FALLBACK_TIMEOUT_SEC}s.",
             }
         except OSError as exc:
             return {

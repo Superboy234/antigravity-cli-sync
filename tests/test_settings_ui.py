@@ -779,6 +779,22 @@ class V12FeaturesTests(unittest.TestCase):
                 srv.server_close()
                 th.join(timeout=3)
 
+    def test_cli_fallback_limit_is_long_and_reported(self) -> None:
+        """Killing the child after 30 s cut off large imports."""
+        self.assertGreaterEqual(settings_ui.CLI_FALLBACK_TIMEOUT_SEC, 120)
+        with tempfile.TemporaryDirectory(prefix="agy_ui_slow_") as tmp:
+            script = Path(tmp) / "slow.py"
+            script.write_text("import time; time.sleep(60)", encoding="utf-8")
+            store = settings_ui.SettingsStore(Path(tmp), Path(tmp) / "antigravity", sync_script=script)
+            old_limit = settings_ui.CLI_FALLBACK_TIMEOUT_SEC
+            settings_ui.CLI_FALLBACK_TIMEOUT_SEC = 1
+            try:
+                result = store._run_cli_fallback("sync_now", {})
+            finally:
+                settings_ui.CLI_FALLBACK_TIMEOUT_SEC = old_limit
+        self.assertFalse(result["ok"])
+        self.assertIn("after 1s", result["error"])
+
     def test_cli_fallback_enforces_utf8_under_cp932_env(self) -> None:
         with tempfile.TemporaryDirectory(prefix="agy_ui_utf8_") as tmp:
             gemini_dir = Path(tmp) / ".gemini"
