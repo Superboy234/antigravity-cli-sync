@@ -3735,6 +3735,102 @@ def _take_action_request(req_path: Path) -> Optional[Tuple[Optional[Dict[str, An
     return parsed, None
 
 
+# What the sync reads from a CLI database. If an `agy` update changes this, --self-check says so.
+_REQUIRED_COLUMNS = {
+    "steps": {"metadata", "step_payload"},
+    "trajectory_meta": {"trajectory_id", "cascade_id", "source"},
+    "trajectory_metadata_blob": {"id", "data"},
+}
+
+
+def run_self_check(gemini_dir: Path, cfg: Dict[str, Any], cfg_err: Optional[str]) -> int:
+    """Print a read-only health report. Returns 1 if something needs attention.
+
+    It names no conversation, title or folder, so it can be pasted into a bug report.
+    """
+    app_dir = gemini_dir / "antigravity"
+    problems = 0
+
+    def line(ok: bool, name: str, text: str) -> None:
+        nonlocal problems
+        problems += not ok
+        print(f"[{'OK' if ok else 'PROBLEM'}] {name}: {text}", flush=True)
+
+    line(sys.version_info >= (3, 9), "python", f"{sys.version.split()[0]} on {sys.platform}, SQLite {sqlite3.sqlite_version}")
+    state = "sync enabled" if cfg["enabled"] else "sync paused"
+    line(not cfg_err, "config", state if not cfg_err else "cannot be used; fix the JSON or reset it in the settings")
+
+    aged = []
+    try:
+        with os.scandir(gemini_dir / "antigravity-cli" / "conversations") as it:
+            for ent in it:
+                if ent.name.endswith(".db") and ent.is_file():
+                    aged.append((ent.stat().st_mtime_ns, Path(ent.path)))
+    except OSError:
+        pass
+    aged.sort(reverse=True)
+    line(bool(aged), "cli store", f"{len(aged)} conversation(s)")
+
+    unknown = unreadable = 0
+    newest = [path for _mtime, path in aged[:5]]
+    for db in newest:
+        try:
+            columns = _query_sqlite(
+                db,
+                lambda con: {t: {r[1] for r in con.execute(f"PRAGMA table_info({t})")} for t in _REQUIRED_COLUMNS},
+                prefix="agy_check_",
+                snapshot=sqlite_safe_backup,
+            )
+            unknown += any(not need <= columns[table] for table, need in _REQUIRED_COLUMNS.items())
+        except (OSError, sqlite3.Error):
+            unreadable += 1
+    if newest:
+        line(
+            not unknown,
+            "cli format",
+            f"newest {len(newest)}: {len(newest) - unknown - unreadable} known, {unknown} unknown, {unreadable} unreadable now",
+        )
+
+    try:
+        records = load_import_map(app_dir / IMPORT_MAP_FILENAME)
+    except ImportMapError:
+        line(False, "import map", "damaged or unreadable; nothing is synced until it is restored")
+        records = {}
+    else:
+        alive = no_source = 0
+        for cli_uuid, rec in records.items():
+            app_uuid = _record_app_uuid(rec)
+            if app_uuid and (app_dir / "conversations" / f"{app_uuid}.db").exists():
+                alive += 1
+                no_source += not (gemini_dir / "antigravity-cli" / "conversations" / f"{cli_uuid}.db").exists()
+        limit = int(cfg["filters"]["max_imported_total"])
+        line(
+            True,
+            "imports",
+            f"{alive} App copies (limit {limit or 'none'}), {no_source} of them without a CLI original, "
+            f"{len(records) - alive} removed",
+        )
+
+    try:
+        status = json.loads(_read_text_bounded(app_dir / STATUS_FILENAME, max_bytes=MAX_CONFIG_BYTES))
+        if not isinstance(status, dict):
+            raise ValueError("not an object")
+    except (OSError, ValueError, RecursionError):
+        line(True, "daemon", "no status file; it has not run yet")
+    else:
+        stats = status.get("last_sync_stats") if isinstance(status.get("last_sync_stats"), dict) else {}
+        # The message itself can contain paths
+        failing = bool(status.get("sync_error"))
+        line(
+            not failing,
+            "daemon",
+            ("reports a sync error, see sync_error in the status file" if failing else "no sync error")
+            + f"; running at last report: {'yes' if status.get('watching') else 'no'}"
+            + f", waiting for a free place: {_record_int(stats, 'skipped_cap')}",
+        )
+    return 1 if problems else 0
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Safely clone/sync agy CLI conversations into Antigravity App."
@@ -3755,6 +3851,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--init-config",
         action="store_true",
         help="Write default cli_sync_config.json (if missing, or with --force) and exit",
+    )
+    parser.add_argument(
+        "--self-check",
+        action="store_true",
+        help="Print a read-only health report without conversation names, then exit.",
     )
     parser.add_argument(
         "--show-config",
@@ -4120,8 +4221,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     loader = HotConfigLoader(config_path)
-    base_cfg, _, _ = loader.load_if_changed(quiet=False)
+    base_cfg, _, cfg_err = loader.load_if_changed(quiet=args.self_check)
     eff_cfg = merge_cli_overrides(base_cfg, args)
+
+    if args.self_check:
+        return run_self_check(args.gemini_dir, eff_cfg, cfg_err)
 
     if args.show_config:
         print(json.dumps(eff_cfg, indent=2, ensure_ascii=False))
