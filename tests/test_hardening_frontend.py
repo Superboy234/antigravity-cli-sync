@@ -996,5 +996,80 @@ class SettingsPageStaleResponseTests(NodeScenarioTestCase):
     }
 
 
+class SettingsPagePendingActionTests(NodeScenarioTestCase):
+    """ui/app.js: a queued daemon action is reported once the status file shows its result."""
+
+    SCENARIOS = {
+        "finished_action_is_found_in_recent_actions": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            st.pendingRequestId = 'req-1';
+            app.firePoll();
+            await h.flush();
+            const later = { request_id: 'req-2', action: 'sync_now', status: 'ok', message: 'later action' };
+            app.pending('GET', '/api/state')[0].respond(app.state({
+              status: { running: true, raw: {
+                last_action: later,
+                recent_actions: [null, later, { request_id: 'req-1', action: 'apply_existing', status: 'ok', message: 'applied 3' }],
+              } },
+            }));
+            await h.flush();
+            assert.strictEqual(st.pendingRequestId, null, 'a result that is no longer last_action must still be found');
+            assert.ok(app.toast().includes('applied 3'), app.toast());
+            assert.strictEqual(app.el('toast').classList.contains('toast-error'), false);
+            assert.strictEqual(app.pending('GET', '/api/imported').length, 1, 'the history list is refreshed');
+        """,
+        "failed_action_in_recent_actions_is_reported_as_an_error": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            st.pendingRequestId = 'req-1';
+            app.firePoll();
+            await h.flush();
+            app.pending('GET', '/api/state')[0].respond(app.state({
+              status: { running: true, raw: {
+                last_action: { request_id: 'req-2', action: 'sync_now', status: 'ok' },
+                recent_actions: [{ request_id: 'req-1', action: 'prune_filtered', status: 'error', message: 'disk full' }],
+              } },
+            }));
+            await h.flush();
+            assert.strictEqual(st.pendingRequestId, null);
+            assert.ok(app.toast().includes('disk full'), app.toast());
+            assert.strictEqual(app.el('toast').classList.contains('toast-error'), true);
+        """,
+        "old_daemon_without_recent_actions_still_matches_last_action": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            st.pendingRequestId = 'req-1';
+            app.firePoll();
+            await h.flush();
+            app.pending('GET', '/api/state')[0].respond(app.state({
+              status: { running: true, raw: {
+                last_action: { request_id: 'req-1', action: 'apply_existing', status: 'ok', message: 'applied 3' },
+              } },
+            }));
+            await h.flush();
+            assert.strictEqual(st.pendingRequestId, null);
+            assert.ok(app.toast().includes('applied 3'), app.toast());
+        """,
+        "unfinished_action_stays_pending_whatever_recent_actions_holds": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            st.pendingRequestId = 'req-1';
+            const shapes = [undefined, null, 'req-1', 42, {}, { request_id: 'req-1' }, [], [null, 'req-1', 7, { request_id: 'other' }]];
+            for (const recent of shapes) {
+              const raw = { last_action: { request_id: 'other', action: 'sync_now', status: 'ok' } };
+              if (recent !== undefined) raw.recent_actions = recent;
+              app.firePoll();
+              await h.flush();
+              app.pending('GET', '/api/state')[0].respond(app.state({ status: { running: true, raw } }));
+              await h.flush();
+              assert.strictEqual(st.pendingRequestId, 'req-1', `still pending for recent_actions=${JSON.stringify(recent)}`);
+              assert.strictEqual(app.toast(), '');
+            }
+            assert.strictEqual(st.status.running, true, 'the status itself is still applied');
+        """,
+    }
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -948,23 +948,28 @@
         alertEl.classList.add('hidden');
       }
 
-      // Check if a pending background action just completed
-      if (
-        appState.pendingRequestId &&
-        data.status &&
-        data.status.raw &&
-        data.status.raw.last_action &&
-        data.status.raw.last_action.request_id === appState.pendingRequestId
-      ) {
-        const la = data.status.raw.last_action;
-        appState.pendingRequestId = null;
-        showToast(
-          la.status === 'error'
-            ? `${t('actionFailed')}: ${la.message || ''}`
-            : `${t('actionDone')}: ${la.message || la.action}`,
-          la.status === 'error'
-        );
-        loadImported();
+      // Check if a pending background action just completed. `recent_actions` is only
+      // written by newer daemons; it keeps a result findable after a later action has
+      // already replaced `last_action`.
+      if (appState.pendingRequestId && data.status && data.status.raw) {
+        const rawSt = data.status.raw;
+        let matched = null;
+        if (rawSt.last_action && rawSt.last_action.request_id === appState.pendingRequestId) {
+          matched = rawSt.last_action;
+        } else if (Array.isArray(rawSt.recent_actions)) {
+          matched =
+            rawSt.recent_actions.find((a) => a && a.request_id === appState.pendingRequestId) || null;
+        }
+        if (matched) {
+          appState.pendingRequestId = null;
+          showToast(
+            matched.status === 'error'
+              ? `${t('actionFailed')}: ${matched.message || ''}`
+              : `${t('actionDone')}: ${matched.message || matched.action}`,
+            matched.status === 'error'
+          );
+          loadImported();
+        }
       }
 
       renderProjectDropdowns();
