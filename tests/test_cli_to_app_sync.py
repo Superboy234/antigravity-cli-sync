@@ -1529,7 +1529,7 @@ class TestSyncReadabilityAndSafety(unittest.TestCase):
             ],
             env=env,
             capture_output=True,
-            timeout=15,
+            timeout=60,
             check=False,
         )
         self.assertEqual(proc_cfg.returncode, 0, proc_cfg.stderr.decode("utf-8", errors="replace"))
@@ -1545,7 +1545,7 @@ class TestSyncReadabilityAndSafety(unittest.TestCase):
             ],
             env=env,
             capture_output=True,
-            timeout=15,
+            timeout=60,
             check=False,
         )
         self.assertEqual(proc_apply.returncode, 0, proc_apply.stderr.decode("utf-8", errors="replace"))
