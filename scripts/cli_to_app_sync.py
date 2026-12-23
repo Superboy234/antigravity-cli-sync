@@ -2105,6 +2105,27 @@ def clone_or_update_conversation(
         elif is_new_import and archive_on_import:
             want_archived = True
 
+        def refresh_annotation() -> None:
+            """Building the clone took time: what the user changed meanwhile wins over the plan."""
+            nonlocal ann_text, effective_title, want_archived, view_sec
+            if ann_text is None:
+                return
+            before = _parse_pbtxt_metadata(ann_text)
+            try:
+                ann_text = _read_text_bounded(dst_ann, max_bytes=MAX_PBTXT_BYTES).replace("\r\n", "\n")
+            except FileNotFoundError:
+                return
+            except ValueError:
+                ann_text = None
+                return
+            now = _parse_pbtxt_metadata(ann_text)
+            if now.get("title") != before.get("title"):
+                effective_title = now.get("title") or effective_title
+            if now.get("archived") != before.get("archived"):
+                want_archived = None
+            if now.get("last_user_view_time_sec") != before.get("last_user_view_time_sec"):
+                view_sec = None
+
         def write_side_files() -> None:
             dst_brain = app_dir / "brain" / app_uuid
             if copy_brain:
@@ -2143,6 +2164,7 @@ def clone_or_update_conversation(
         replaced = True
         if not is_new_clone:
             try:
+                refresh_annotation()
                 write_side_files()
             except Exception as exc:
                 print(
@@ -2271,19 +2293,26 @@ def _app_clone_diverged(app_steps: Optional[int], prev_steps: int) -> bool:
     return app_steps is None or app_steps != prev_steps
 
 
+def _user_annotations(ann: Dict[str, Any]) -> Dict[str, Any]:
+    """The part of an annotation that only the user changes in the App."""
+    return {k: ann.get(k) for k in ("title", "archived", "pinned", "starred", "tags", "conversationGroupId")}
+
+
 def _why_not_replace(
     app_dir: Path,
     app_uuid: str,
     known_steps: int,
     *,
     new_steps: Optional[int] = None,
+    carried_ann: Optional[Dict[str, Any]] = None,
     count_steps: Callable[[Path], Optional[int]] = count_steps_readonly,
 ) -> Optional[str]:
     """Return why an App copy must not be deleted or overwritten right now, or None.
 
     Every path that deletes or replaces a copy asks this immediately before it does so: reading
     and cloning take time, and the user may open the conversation and type meanwhile.
-    `known_steps` is what the sync itself wrote, `new_steps` what would take its place.
+    `known_steps` is what the sync itself wrote, `new_steps` what would take its place, and
+    `carried_ann` the annotation that was carried over to the replacement.
     Fails closed: whatever cannot be verified is kept.
     """
     if is_conversation_locked(app_dir / "presence", app_uuid):
@@ -2295,6 +2324,10 @@ def _why_not_replace(
         return "diverged"
     if new_steps is not None and new_steps < app_steps:
         return "source_incomplete"
+    if carried_ann is not None:
+        ann = read_pbtxt_metadata(app_dir / "annotations" / f"{app_uuid}.pbtxt")
+        if _user_annotations(ann) != _user_annotations(carried_ann):
+            return "annotation_changed"
     return None
 
 
@@ -2867,6 +2900,9 @@ def _run_batch_action(
                     # Hot-Replace with a fresh UUID when LS is running so frontend merges do not keep older higher timestamps
                     use_hot_replace = ls_available
                     old_brain_dir = app_dir / "brain" / app_uuid
+                    wanted_meta = dict(preserved_disk)
+                    if action_norm == "apply_existing" and params.get("sync_archive"):
+                        wanted_meta["archived"] = preserved_rpc["archived"] = bool(cfg["archive_on_import"])
 
                     new_app_uuid, new_traj_id, eff_title, app_mtime_ns, _max_ts = clone_or_update_conversation(
                         old_uuid,
@@ -2890,7 +2926,7 @@ def _run_batch_action(
                         ),
                         archive_on_import=False,
                         import_tags=cfg["import_tags"] or None,
-                        preserved_disk_meta=preserved_disk,
+                        preserved_disk_meta=wanted_meta,
                         force_title=preserved_rpc.get("title") or rec.get("title") or None,
                         is_new_import=False,
                         extra_src_brain=old_brain_dir if use_hot_replace else None,
@@ -2902,12 +2938,6 @@ def _run_batch_action(
                     copied_steps = count_steps_readonly(app_dir / "conversations" / f"{new_app_uuid}.db")
                     if copied_steps is not None:
                         steps_now = copied_steps  # the CLI may have added steps since they were counted
-
-                    # Sync archive state if apply_existing explicitly requested it
-                    if action_norm == "apply_existing" and params.get("sync_archive"):
-                        want_arch = bool(cfg["archive_on_import"])
-                        preserved_rpc["archived"] = want_arch
-                        patch_pbtxt_file(app_dir / "annotations" / f"{new_app_uuid}.pbtxt", archived=want_arch)
 
                     rpc_ann = _build_rpc_annotations(
                         title=eff_title,
@@ -2929,7 +2959,11 @@ def _run_batch_action(
                         stats["errors"] += 1
                         continue
                     if use_hot_replace and _why_not_replace(
-                        app_dir, app_uuid, _record_int(rec, "steps"), new_steps=copied_steps or 0
+                        app_dir,
+                        app_uuid,
+                        _record_int(rec, "steps"),
+                        new_steps=copied_steps or 0,
+                        carried_ann=preserved_disk,
                     ):
                         _remove_app_clone(app_dir, new_app_uuid, ls_available=True)
                         stats["skipped_diverged"] += 1
@@ -3651,7 +3685,11 @@ def run_sync_pass(
 
             if use_hot_replace and existing and old_app_uuid:
                 changed_in_app = hot_replace_ok and _why_not_replace(
-                    app_dir, old_app_uuid, _record_int(existing, "steps"), new_steps=copied_steps or 0
+                    app_dir,
+                    old_app_uuid,
+                    _record_int(existing, "steps"),
+                    new_steps=copied_steps or 0,
+                    carried_ann=preserved_disk,
                 )
                 if not hot_replace_ok or changed_in_app:
                     # Roll back the staged clone so the existing App UUID stays, without duplicates

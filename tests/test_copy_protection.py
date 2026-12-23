@@ -201,6 +201,51 @@ class ChangedMeanwhileTest(CopyProtectionCase):
         self.assertEqual((stats["updated"], stats["skipped_diverged"], stats["errors"]), (0, 1, 0))
         self.assertIn(TYPED, _payloads(copy))
 
+    def test_annotation_changed_during_an_in_place_update_is_kept(self) -> None:
+        cid, src = self.conv()
+        self.sync()
+        ann = self.annotation_of(cid)
+        for name, act in (
+            ("update", self.sync),
+            ("re-sort", lambda: self.action("apply_sort_to_bottom", sort_to_bottom=True)),
+        ):
+            with self.subTest(name):
+                _add_step(src, 10 + len(_payloads(src)))
+                text = f'title:"renamed before {name}"\npinned:true\narchived:true\n'
+                with self.during_copy(lambda: ann.write_text(text, encoding="utf-8")):
+                    act()
+                got = sync_mod.read_pbtxt_metadata(ann)
+                self.assertEqual(
+                    (got.get("title"), got.get("pinned"), got.get("archived")),
+                    (f"renamed before {name}", True, True),
+                )
+                ann.write_text('title:"plain"\n', encoding="utf-8")
+                self.sync()
+
+    def test_annotation_changed_during_a_hot_replace_keeps_the_old_copy(self) -> None:
+        cid, src = self.conv()
+        self.sync()
+        _add_step(src, 3)
+        copy, ann = self.copy_of(cid), self.annotation_of(cid)
+        self.cfg["hot_reload"] = True
+        with mock.patch.object(sync_mod, "has_inherited_ls_env", lambda: True), mock.patch.object(
+            sync_mod, "call_conversation_rpc", lambda *_a: (True, {}, "ok")
+        ), self.during_copy(lambda: ann.write_text("pinned:true\n", encoding="utf-8")):
+            self.assertEqual(self.sync().get("skipped_diverged"), 1)
+        self.assertEqual(self.copy_of(cid), copy)
+        self.assertTrue(copy.exists())
+        self.assertEqual(ann.read_text(encoding="utf-8"), "pinned:true\n")
+
+    def test_archive_request_on_a_damaged_annotation_does_not_strand_the_copy(self) -> None:
+        cid, src = self.conv()
+        self.sync()
+        _add_step(src, 3)
+        self.annotation_of(cid).write_bytes(b'title:"\xe6\x9c"\n')
+        self.cfg["sort_to_bottom"] = True
+        self.assertEqual(self.action("apply_existing", sync_archive=True)["errors"], 0)
+        _add_step(src, 4)
+        self.assertEqual(self.sync(), {"updated": 1})
+
 
 class UserContentTest(CopyProtectionCase):
     def test_conversation_rewound_and_continued_in_the_app_is_kept(self) -> None:
