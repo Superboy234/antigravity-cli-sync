@@ -148,6 +148,9 @@
       statusRunning: '同步服務運行中',
       statusPaused: '已暫停自動同步',
       statusStopped: '同步服務未執行',
+      syncErrorPrefix: '同步失敗：',
+      limitReached: '已達導入上限：還有 {n} 筆新對話等待導入。',
+      limitEvicted: '已移除 {n} 筆較舊的導入對話以符合上限。',
       modeSidecar: 'Antigravity 面板',
       modeStandalone: '本機瀏覽器',
       savedOk: '已儲存設定，Sidecar 將於下一輪自動熱套用。',
@@ -319,6 +322,9 @@
       statusRunning: 'Sidecar Running',
       statusPaused: 'Auto-Sync Paused',
       statusStopped: 'Sidecar Stopped',
+      syncErrorPrefix: 'Sync failed: ',
+      limitReached: 'Import limit reached: {n} new conversation(s) waiting.',
+      limitEvicted: '{n} older imported conversation(s) removed to stay within the limit.',
       modeSidecar: 'Antigravity Pane',
       modeStandalone: 'Local Browser',
       savedOk: 'Saved. Running sidecar will hot-reload on its next cycle.',
@@ -388,9 +394,16 @@
     importedTotal: 0,
     selectedIds: new Set(),
     busyAction: false,
+    saving: false,
     pendingRequestId: null,
+    stateReqSeq: 0,
+    stateLoadsInFlight: 0,
+    importedReqSeq: 0,
+    importedAbort: null,
+    searchDebounce: null,
     toastTimer: null,
     pollTimer: null,
+    themeObserver: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -422,11 +435,17 @@
     document.documentElement.dataset.theme = lum < 0.5 ? 'dark' : 'light';
   }
 
+  function startThemeObserver() {
+    if (appState.themeObserver || typeof MutationObserver === 'undefined') return;
+    appState.themeObserver = new MutationObserver(syncThemeFromHost);
+    appState.themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['style'],
+    });
+  }
+
   syncThemeFromHost();
-  new MutationObserver(syncThemeFromHost).observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ['style'],
-  });
+  startThemeObserver();
 
   // ---------- Secure API Fetch ----------
   function getCsrfMetaToken() {
@@ -712,8 +731,32 @@
     updateSaveBar();
   }
 
+  // Sync problems the daemon reports in its status file. All fields are optional: an older
+  // daemon, or a value of the wrong type, yields no notice.
+  function describeSyncProblems(raw) {
+    const stats = (raw && raw.last_sync_stats) || {};
+    const count = (v) => (Number.isInteger(v) && v > 0 ? v : 0);
+    const skipped = count(stats.skipped_cap);
+    const evicted = count(stats.evicted);
+    const limit = [];
+    if (skipped) limit.push(t('limitReached').replace('{n}', String(skipped)));
+    if (evicted) limit.push(t('limitEvicted').replace('{n}', String(evicted)));
+    const err = raw && typeof raw.sync_error === 'string' ? raw.sync_error.trim() : '';
+    return { error: err ? t('syncErrorPrefix') + err : '', limit: limit.join(' ') };
+  }
+
+  // Alert regions are announced on every change, so a poll must not rewrite equal text.
+  function setNotice(id, text) {
+    const box = $(id);
+    if (box.textContent !== text) box.textContent = text;
+    box.classList.toggle('hidden', !text);
+  }
+
   function renderStatusHeader() {
     const st = appState.status;
+    const problems = describeSyncProblems(st && st.raw);
+    setNotice('sync-error-alert', problems.error);
+    setNotice('limit-notice', problems.limit);
     const badge = $('sidecar-badge');
     const badgeText = $('sidecar-badge-text');
     const lsBadge = $('ls-badge');
@@ -901,11 +944,21 @@
   }
 
   // ---------- Data Loading ----------
-  async function loadState({ preserveDraft = true } = {}) {
+  // A response is applied only when it is still the latest request and no save/reset
+  // completed after it was sent (both advance `stateReqSeq`); anything older would roll
+  // the form back. Background polls (`fromPoll`) never stack on a pending request and
+  // never raise error toasts.
+  async function loadState({ preserveDraft = true, fromPoll = false } = {}) {
+    if (fromPoll && appState.stateLoadsInFlight > 0) return;
+    const reqSeq = ++appState.stateReqSeq;
+    appState.stateLoadsInFlight += 1;
     try {
       const { ok, data } = await apiFetch('/api/state', { method: 'GET' });
+      if (reqSeq !== appState.stateReqSeq) return;
       if (!ok || !data) {
-        showToast(t('errLoadFailed') + (data && data.error ? data.error : 'HTTP error'), true);
+        if (!fromPoll) {
+          showToast(t('errLoadFailed') + (data && data.error ? data.error : 'HTTP error'), true);
+        }
         return;
       }
       const hadDirty = preserveDraft && isDirty();
@@ -934,23 +987,28 @@
         alertEl.classList.add('hidden');
       }
 
-      // Check if a pending background action just completed
-      if (
-        appState.pendingRequestId &&
-        data.status &&
-        data.status.raw &&
-        data.status.raw.last_action &&
-        data.status.raw.last_action.request_id === appState.pendingRequestId
-      ) {
-        const la = data.status.raw.last_action;
-        appState.pendingRequestId = null;
-        showToast(
-          la.status === 'error'
-            ? `${t('actionFailed')}: ${la.message || ''}`
-            : `${t('actionDone')}: ${la.message || la.action}`,
-          la.status === 'error'
-        );
-        loadImported();
+      // Check if a pending background action just completed. `recent_actions` is only
+      // written by newer daemons; it keeps a result findable after a later action has
+      // already replaced `last_action`.
+      if (appState.pendingRequestId && data.status && data.status.raw) {
+        const rawSt = data.status.raw;
+        let matched = null;
+        if (rawSt.last_action && rawSt.last_action.request_id === appState.pendingRequestId) {
+          matched = rawSt.last_action;
+        } else if (Array.isArray(rawSt.recent_actions)) {
+          matched =
+            rawSt.recent_actions.find((a) => a && a.request_id === appState.pendingRequestId) || null;
+        }
+        if (matched) {
+          appState.pendingRequestId = null;
+          showToast(
+            matched.status === 'error'
+              ? `${t('actionFailed')}: ${matched.message || ''}`
+              : `${t('actionDone')}: ${matched.message || matched.action}`,
+            matched.status === 'error'
+          );
+          loadImported();
+        }
       }
 
       renderProjectDropdowns();
@@ -959,11 +1017,27 @@
       if (!hadDirty) renderForm();
       else updateSaveBar();
     } catch (err) {
-      showToast(t('errLoadFailed') + err.message, true);
+      if (reqSeq === appState.stateReqSeq && !fromPoll) {
+        showToast(t('errLoadFailed') + err.message, true);
+      }
+    } finally {
+      appState.stateLoadsInFlight -= 1;
     }
   }
 
   async function loadImported() {
+    const reqSeq = ++appState.importedReqSeq;
+    if (appState.importedAbort) {
+      try {
+        appState.importedAbort.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      appState.importedAbort = null;
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    appState.importedAbort = controller;
+
     const params = new URLSearchParams();
     const q = $('hist-search').value.trim();
     const state = $('hist-state').value;
@@ -974,24 +1048,42 @@
     params.set('limit', '250');
 
     try {
-      const { ok, data } = await apiFetch(`/api/imported?${params.toString()}`, { method: 'GET' });
-      if (!ok || !data) return;
+      const fetchOpts = controller ? { method: 'GET', signal: controller.signal } : { method: 'GET' };
+      const { ok, data } = await apiFetch(`/api/imported?${params.toString()}`, fetchOpts);
+      if (reqSeq !== appState.importedReqSeq || !ok || !data) return;
       appState.importedItems = Array.isArray(data.items) ? data.items : [];
       appState.importedFiltered = Number(data.filtered || 0);
       appState.importedTotal = Number(data.total || 0);
+      // Prune stale selected IDs when viewing unfiltered full page so Set cannot grow unbounded
+      if (!q && state === 'all' && proj === 'all' && appState.importedItems.length >= appState.importedTotal) {
+        const aliveIds = new Set(appState.importedItems.map((i) => i.cli_uuid));
+        for (const sid of Array.from(appState.selectedIds)) {
+          if (!aliveIds.has(sid)) appState.selectedIds.delete(sid);
+        }
+      }
       if (data.counts) {
         appState.summary = { ...(appState.summary || {}), ...data.counts };
         renderStatusHeader();
       }
       renderHistoryList();
-    } catch {
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
       // Ignore transient poll error
+    } finally {
+      if (appState.importedAbort === controller) {
+        appState.importedAbort = null;
+      }
     }
   }
 
   // ---------- Save & Reset ----------
-  async function saveConfig() {
-    if (!appState.draft) return false;
+  // Save, reset and batch actions exclude each other: `saving` covers a save/reset in
+  // flight, `busyAction` a batch action. Only an action that already holds
+  // `busyAction` may save (its implicit "save the form first" step).
+  async function saveConfig({ allowDuringAction = false } = {}) {
+    if (!appState.draft || appState.saving || (!allowDuringAction && appState.busyAction)) {
+      return false;
+    }
     if (
       appState.draft.project_routing === 'dedicated' &&
       !String(appState.draft.dedicated_project_id || '').trim()
@@ -1005,6 +1097,7 @@
       return false;
     }
 
+    appState.saving = true;
     const btn = $('btn-save');
     btn.disabled = true;
     try {
@@ -1016,6 +1109,7 @@
         showToast(t('errSaveFailed') + (data && data.error ? data.error : 'error'), true);
         return false;
       }
+      appState.stateReqSeq += 1; // discard state snapshots requested before this save
       appState.serverConfig = deepClone(data.config);
       appState.draft = deepClone(data.config);
       renderForm();
@@ -1026,18 +1120,24 @@
       showToast(t('errSaveFailed') + err.message, true);
       return false;
     } finally {
+      appState.saving = false;
       btn.disabled = false;
     }
   }
 
   async function resetConfig() {
+    if (appState.saving || appState.busyAction) return;
     if (!window.confirm(t('resetConfirm'))) return;
+    appState.saving = true;
+    const resetBtn = $('btn-reset');
+    if (resetBtn) resetBtn.disabled = true;
     try {
       const { ok, data } = await apiFetch('/api/config/reset', { method: 'POST', body: '{}' });
       if (!ok || !data || !data.ok) {
         showToast(t('errSaveFailed') + (data && data.error ? data.error : 'error'), true);
         return;
       }
+      appState.stateReqSeq += 1; // discard state snapshots requested before this reset
       appState.serverConfig = deepClone(data.config);
       appState.draft = deepClone(data.config);
       renderForm();
@@ -1045,6 +1145,9 @@
       showToast(t('resetOk'));
     } catch (err) {
       showToast(t('errSaveFailed') + err.message, true);
+    } finally {
+      appState.saving = false;
+      if (resetBtn) resetBtn.disabled = false;
     }
   }
 
@@ -1090,77 +1193,9 @@
     showToast(t('presetAppliedToast'));
   }
 
-  async function runTwoStepPrune(removeAll) {
-    if (appState.busyAction) return;
-    if (!removeAll && isDirty()) {
-      const savedOk = await saveConfig();
-      if (!savedOk) return;
-    }
-    appState.busyAction = true;
-    setActionButtonsDisabled(true);
-    let previewStats = null;
-    try {
-      const { ok, data } = await apiFetch('/api/action', {
-        method: 'POST',
-        body: JSON.stringify({
-          action: 'preview_prune',
-          params: removeAll ? { remove_all: true } : {},
-        }),
-      });
-      if (!ok || !data || !data.ok || !data.result || !data.result.stats) {
-        const msg = (data && (data.error || (data.result && data.result.message))) || 'failed';
-        showToast(`${t('actionFailed')}: ${msg}`, true);
-        return;
-      }
-      previewStats = data.result.stats;
-    } catch (err) {
-      showToast(`${t('actionFailed')}: ${err.message}`, true);
-      return;
-    } finally {
-      appState.busyAction = false;
-      setActionButtonsDisabled(false);
-    }
-
-    const wouldPrune = Number(previewStats.would_prune || 0);
-    const wouldKeep = Number(previewStats.would_keep || 0);
-    const prot = Number(previewStats.protected || 0);
-    const total = Number(previewStats.total_alive || 0);
-    if (wouldPrune <= 0) {
-      showToast(`${t('pruneNoneFound')} (${wouldKeep} / ${total}, protected=${prot}).`);
-      return;
-    }
-
-    const reasonPairs = Object.entries(previewStats.reasons || {})
-      .map(([k, v]) => `${k}: ${v}`)
-      .join(', ');
-    const lines = [
-      t('pruneConfirmHeader'),
-      '',
-      t('pruneConfirmStats')
-        .replace('{prune}', String(wouldPrune))
-        .replace('{keep}', String(wouldKeep))
-        .replace('{prot}', String(prot))
-        .replace('{total}', String(total)),
-    ];
-    if (reasonPairs) {
-      lines.push(t('pruneConfirmReasons').replace('{reasons}', reasonPairs));
-    }
-    lines.push('', t('pruneConfirmAsk'));
-    if (!window.confirm(lines.join('\n'))) {
-      return;
-    }
-
-    await runAction(removeAll ? 'remove_imported' : 'prune_filtered', {});
-  }
-
-  async function runAction(action, extraParams = {}) {
-    if (appState.busyAction) return;
-    if (action === 'apply_existing' && isDirty()) {
-      const savedOk = await saveConfig();
-      if (!savedOk) return;
-    }
-    appState.busyAction = true;
-    setActionButtonsDisabled(true);
+  // Runs one action request and the follow-up refresh. The caller holds `busyAction`
+  // and handles errors.
+  async function _executeActionLocked(action, extraParams = {}) {
     showToast(t('actionRunning'));
 
     const params = { ...extraParams };
@@ -1182,40 +1217,163 @@
       }
     }
 
+    const { ok, data } = await apiFetch('/api/action', {
+      method: 'POST',
+      body: JSON.stringify({ action, params }),
+    });
+
+    if (!ok || !data || !data.ok) {
+      const msg = (data && (data.error || (data.result && data.result.message))) || 'failed';
+      showToast(`${t('actionFailed')}: ${msg}`, true);
+      return;
+    }
+
+    if (data.pending) {
+      appState.pendingRequestId = data.request_id || null;
+      showToast(t('actionQueued'));
+    } else {
+      const detail =
+        (data.result && data.result.message) || data.message || action;
+      const viaNote = data.via === 'cli_fallback' ? ' (CLI fallback)' : '';
+      showToast(`${t('actionDone')}${viaNote}: ${detail}`);
+    }
+
+    if (extraParams.ids) {
+      appState.selectedIds.clear();
+      renderSelectionBar();
+    }
+    await loadState({ preserveDraft: true });
+    await loadImported();
+  }
+
+  async function runTwoStepPrune(removeAll) {
+    if (appState.busyAction || appState.saving) return;
+    appState.busyAction = true;
+    setActionButtonsDisabled(true);
     try {
+      if (!removeAll && isDirty()) {
+        const savedOk = await saveConfig({ allowDuringAction: true });
+        if (!savedOk) return;
+      }
       const { ok, data } = await apiFetch('/api/action', {
         method: 'POST',
-        body: JSON.stringify({ action, params }),
+        body: JSON.stringify({
+          action: 'preview_prune',
+          params: removeAll ? { remove_all: true } : {},
+        }),
       });
-
-      if (!ok || !data || !data.ok) {
+      if (!ok || !data || !data.ok || !data.result || !data.result.stats) {
         const msg = (data && (data.error || (data.result && data.result.message))) || 'failed';
         showToast(`${t('actionFailed')}: ${msg}`, true);
         return;
       }
+      const previewStats = data.result.stats;
 
-      if (data.pending) {
-        appState.pendingRequestId = data.request_id || null;
-        showToast(t('actionQueued'));
-      } else {
-        const detail =
-          (data.result && data.result.message) || data.message || action;
-        const viaNote = data.via === 'cli_fallback' ? ' (CLI fallback)' : '';
-        showToast(`${t('actionDone')}${viaNote}: ${detail}`);
+      const wouldPrune = Number(previewStats.would_prune || 0);
+      const wouldKeep = Number(previewStats.would_keep || 0);
+      const prot = Number(previewStats.protected || 0);
+      const total = Number(previewStats.total_alive || 0);
+      if (wouldPrune <= 0) {
+        showToast(`${t('pruneNoneFound')} (${wouldKeep} / ${total}, protected=${prot}).`);
+        return;
       }
 
-      if (extraParams.ids) {
-        appState.selectedIds.clear();
-        renderSelectionBar();
+      const reasonPairs = Object.entries(previewStats.reasons || {})
+        .map(([k, v]) => `${k}: ${v}`)
+        .join(', ');
+      const lines = [
+        t('pruneConfirmHeader'),
+        '',
+        t('pruneConfirmStats')
+          .replace('{prune}', String(wouldPrune))
+          .replace('{keep}', String(wouldKeep))
+          .replace('{prot}', String(prot))
+          .replace('{total}', String(total)),
+      ];
+      if (reasonPairs) {
+        lines.push(t('pruneConfirmReasons').replace('{reasons}', reasonPairs));
       }
-      await loadState({ preserveDraft: true });
-      await loadImported();
+      lines.push('', t('pruneConfirmAsk'));
+      if (!window.confirm(lines.join('\n'))) {
+        return;
+      }
+
+      await _executeActionLocked(removeAll ? 'remove_imported' : 'prune_filtered', {});
     } catch (err) {
       showToast(`${t('actionFailed')}: ${err.message}`, true);
     } finally {
       appState.busyAction = false;
       setActionButtonsDisabled(false);
     }
+  }
+
+  async function runAction(action, extraParams = {}) {
+    if (appState.busyAction || appState.saving) return;
+    appState.busyAction = true;
+    setActionButtonsDisabled(true);
+    try {
+      if (action === 'apply_existing' && isDirty()) {
+        const savedOk = await saveConfig({ allowDuringAction: true });
+        if (!savedOk) return;
+      }
+      await _executeActionLocked(action, extraParams);
+    } catch (err) {
+      showToast(`${t('actionFailed')}: ${err.message}`, true);
+    } finally {
+      appState.busyAction = false;
+      setActionButtonsDisabled(false);
+    }
+  }
+
+  // ---------- Background work lifecycle ----------
+  function startStatusPoll() {
+    if (appState.pollTimer) return;
+    // Periodic lightweight status poll while visible (never stacked on a pending request)
+    appState.pollTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadState({ preserveDraft: true, fromPoll: true });
+      }
+    }, POLL_MS);
+  }
+
+  // The page is going away: either unloading or being parked in the back/forward cache.
+  function stopBackgroundWork() {
+    if (appState.pollTimer) {
+      clearInterval(appState.pollTimer);
+      appState.pollTimer = null;
+    }
+    if (appState.toastTimer) {
+      clearTimeout(appState.toastTimer);
+      appState.toastTimer = null;
+      // Its timer is gone, so do not leave the toast on screen for a later restore.
+      $('toast').classList.add('hidden');
+    }
+    if (appState.searchDebounce) {
+      clearTimeout(appState.searchDebounce);
+      appState.searchDebounce = null;
+    }
+    if (appState.importedAbort) {
+      try {
+        appState.importedAbort.abort();
+      } catch {
+        // Ignore
+      }
+      appState.importedAbort = null;
+    }
+    if (appState.themeObserver) {
+      appState.themeObserver.disconnect();
+      appState.themeObserver = null;
+    }
+  }
+
+  // A page restored from the back/forward cache does not run its boot code again:
+  // re-arm what `pagehide` stopped and refresh the data that went stale meanwhile.
+  function resumeBackgroundWork() {
+    syncThemeFromHost();
+    startThemeObserver();
+    startStatusPoll();
+    loadState({ preserveDraft: true });
+    loadImported();
   }
 
   // ---------- Event Bindings ----------
@@ -1436,7 +1594,7 @@
     });
 
     // Save / Discard / Reset
-    $('btn-save').addEventListener('click', saveConfig);
+    $('btn-save').addEventListener('click', () => saveConfig());
     $('btn-discard').addEventListener('click', () => {
       if (!appState.serverConfig) return;
       appState.draft = deepClone(appState.serverConfig);
@@ -1467,10 +1625,12 @@
     $('btn-remove-imported').addEventListener('click', () => runTwoStepPrune(true));
 
     // History filter & selection
-    let searchDebounce = null;
     $('hist-search').addEventListener('input', () => {
-      if (searchDebounce) clearTimeout(searchDebounce);
-      searchDebounce = setTimeout(loadImported, 180);
+      if (appState.searchDebounce) clearTimeout(appState.searchDebounce);
+      appState.searchDebounce = setTimeout(() => {
+        appState.searchDebounce = null;
+        loadImported();
+      }, 180);
     });
     $('hist-state').addEventListener('change', loadImported);
     $('hist-project').addEventListener('change', loadImported);
@@ -1498,12 +1658,11 @@
       });
     });
 
-    // Periodic lightweight status poll while visible
-    appState.pollTimer = setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        loadState({ preserveDraft: true });
-      }
-    }, POLL_MS);
+    startStatusPoll();
+    window.addEventListener('pagehide', stopBackgroundWork);
+    window.addEventListener('pageshow', (event) => {
+      if (event && event.persisted) resumeBackgroundWork();
+    });
   }
 
   // ---------- Boot ----------

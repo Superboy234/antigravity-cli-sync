@@ -43,6 +43,9 @@
       statusRunning: '同步服務運行中',
       statusPaused: '已暫停自動同步',
       statusStopped: '同步服務未執行',
+      syncErrorPrefix: '同步失敗：',
+      limitReached: '已達導入上限：還有 {n} 筆新對話等待導入。',
+      limitEvicted: '已移除 {n} 筆較舊的導入對話以符合上限。',
       masterTitle: '啟用自動背景同步',
       masterDesc: '關閉後 Sidecar 維持待命，不再自動導入新 CLI 對話；已同步對話不受影響。',
       secPresets: '一鍵推薦預設（Quick Presets）',
@@ -189,6 +192,9 @@
       statusRunning: 'Sidecar Running',
       statusPaused: 'Auto-Sync Paused',
       statusStopped: 'Sidecar Stopped',
+      syncErrorPrefix: 'Sync failed: ',
+      limitReached: 'Import limit reached: {n} new conversation(s) waiting.',
+      limitEvicted: '{n} older imported conversation(s) removed to stay within the limit.',
       masterTitle: 'Enable Automatic Background Sync',
       masterDesc: 'When off, the sidecar stays idle without importing new CLI chats; existing chats stay untouched.',
       secPresets: 'Quick Presets',
@@ -330,7 +336,7 @@
     const nav = String((navigator && navigator.language) || '').toLowerCase();
     const docLang = String((document.documentElement && document.documentElement.lang) || '').toLowerCase();
     if (nav.startsWith('zh') || docLang.startsWith('zh')) return 'zh';
-    const sample = document.querySelector('[data-testid="settings-sidebar"] h1');
+    const sample = document.querySelector('[data-testid="settings-sidebar"] h1, [data-testid="settings-sidebar"] h2');
     if (sample && /[\u4e00-\u9fff]/.test(sample.textContent || '')) return 'zh';
     return 'en';
   }
@@ -352,13 +358,21 @@
     histQuery: '',
     histState: 'all',
     busyAction: false,
+    saving: false,
+    stateReqSeq: 0,
+    stateLoadsInFlight: 0,
+    importedReqSeq: 0,
+    tsReqSeq: 0,
+    inFlightTs: false,
     toastMsg: '',
     toastErr: false,
     toastTimer: null,
     activeDlg: null,
     activeSidebar: null,
-    boundSidebarClick: null,
+    boundSidebarNav: null,
     scanTimer: null,
+    secondaryScanTimer: null,
+    rootMutationTimer: null,
     pollTimer: null,
     reqSeq: 0,
     pendingReqs: new Map(),
@@ -372,6 +386,7 @@
     sidebarObserver: null,
     applyingTimestamps: false,
   };
+  const MAX_PENDING_BRIDGE_REQS = 64;
 
   const t = (key) => (I18N[state.lang] && I18N[state.lang][key]) || I18N.en[key] || key;
 
@@ -426,9 +441,17 @@
 
   function bridgeCall(method, payload = {}, timeoutMs = 20000) {
     return new Promise((resolve) => {
+      if (state.disposed) {
+        resolve({ ok: false, status: 499, data: { ok: false, error: 'Disposed' } });
+        return;
+      }
       const fn = window[BINDING_NAME];
       if (typeof fn !== 'function') {
         resolve({ ok: false, status: 503, data: { ok: false, error: t('errBridge') } });
+        return;
+      }
+      if (state.pendingReqs.size >= MAX_PENDING_BRIDGE_REQS) {
+        resolve({ ok: false, status: 429, data: { ok: false, error: 'Too many pending bridge requests' } });
         return;
       }
       const id = `r${++state.reqSeq}_${Date.now()}`;
@@ -604,6 +627,12 @@
   background: rgba(220, 38, 38, 0.12);
   color: var(--error, #dc2626);
   border: 1px solid rgba(220, 38, 38, 0.25);
+  overflow-wrap: anywhere;
+}
+#${PANE_ID} .cs-alert.warn {
+  background: rgba(217, 119, 6, 0.12);
+  color: var(--warning, #d97706);
+  border-color: rgba(217, 119, 6, 0.25);
 }
 #${PANE_ID} .cs-stats {
   display: grid;
@@ -994,40 +1023,55 @@
   }
 
   // ---------- Data Loading & Actions ----------
-  async function loadState(preserveDraft = true) {
-    const reply = await bridgeCall('get_state', {});
-    if (state.disposed) return;
-    if (!reply || !reply.ok || !reply.data) {
-      state.configError = (reply && reply.data && reply.data.error) || t('errBridge');
+  // A reply is applied only when it is still the latest request and no save/reset
+  // completed after it was sent (both advance `stateReqSeq`); anything older would roll
+  // the form back. Background polls (`fromPoll`) never stack on a pending request and
+  // never replace the last good state with an error banner.
+  async function loadState(preserveDraft = true, fromPoll = false) {
+    if (state.disposed || (fromPoll && state.stateLoadsInFlight > 0)) return;
+    const reqSeq = ++state.stateReqSeq;
+    state.stateLoadsInFlight += 1;
+    try {
+      const reply = await bridgeCall('get_state', {});
+      if (state.disposed || reqSeq !== state.stateReqSeq) return;
+      if (!reply || !reply.ok || !reply.data) {
+        if (!fromPoll) {
+          state.configError = (reply && reply.data && reply.data.error) || t('errBridge');
+          renderPane();
+        }
+        return;
+      }
+      const data = reply.data;
+      const hadDirty = preserveDraft && isDirty();
+      state.projects = Array.isArray(data.projects) ? data.projects : [];
+      state.status = data.status || null;
+      state.summary = data.summary || null;
+      state.configPath = data.config_path || '';
+      state.configError =
+        data.config_parse_error ||
+        (data.status && data.status.raw && data.status.raw.config_error) ||
+        '';
+      state.serverConfig = deepClone(data.config);
+      if (!hadDirty || !state.draft) {
+        state.draft = deepClone(data.config);
+      }
+      renderNavLabel();
       renderPane();
-      return;
+    } finally {
+      state.stateLoadsInFlight -= 1;
     }
-    const data = reply.data;
-    const hadDirty = preserveDraft && isDirty();
-    state.projects = Array.isArray(data.projects) ? data.projects : [];
-    state.status = data.status || null;
-    state.summary = data.summary || null;
-    state.configPath = data.config_path || '';
-    state.configError =
-      data.config_parse_error ||
-      (data.status && data.status.raw && data.status.raw.config_error) ||
-      '';
-    state.serverConfig = deepClone(data.config);
-    if (!hadDirty || !state.draft) {
-      state.draft = deepClone(data.config);
-    }
-    renderNavLabel();
-    renderPane();
   }
 
   async function loadImported() {
+    if (state.disposed) return;
+    const reqSeq = ++state.importedReqSeq;
     const reply = await bridgeCall('get_imported', {
       query: state.histQuery,
       state: state.histState === 'all' ? '' : state.histState,
       limit: 120,
       offset: 0,
     });
-    if (state.disposed || !reply || !reply.ok || !reply.data) return;
+    if (state.disposed || reqSeq !== state.importedReqSeq || !reply || !reply.ok || !reply.data) return;
     state.importedItems = Array.isArray(reply.data.items) ? reply.data.items : [];
     state.importedFiltered = Number(reply.data.filtered || 0);
     if (reply.data.counts) {
@@ -1036,8 +1080,11 @@
     renderPane();
   }
 
-  async function saveConfig() {
-    if (!state.draft) return false;
+  // Save, reset and batch actions exclude each other: `saving` covers a save/reset in
+  // flight, `busyAction` a batch action. Only an action that already holds
+  // `busyAction` may save (its implicit "save the form first" step).
+  async function saveConfig(allowDuringAction = false) {
+    if (!state.draft || state.saving || (!allowDuringAction && state.busyAction)) return false;
     if (state.draft.project_routing === 'dedicated' && !String(state.draft.dedicated_project_id || '').trim()) {
       showToast(t('errDedicated'), true);
       return false;
@@ -1047,31 +1094,49 @@
       showToast(t('errRegex') + rxErr, true);
       return false;
     }
-    const reply = await bridgeCall('save_config', state.draft);
-    if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
-      showToast((reply && reply.data && reply.data.error) || t('actionFailed'), true);
-      return false;
+    state.saving = true;
+    try {
+      const reply = await bridgeCall('save_config', state.draft);
+      if (state.disposed) return false;
+      if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
+        showToast((reply && reply.data && reply.data.error) || t('actionFailed'), true);
+        return false;
+      }
+      state.stateReqSeq += 1; // discard state snapshots requested before this save
+      state.serverConfig = deepClone(reply.data.config);
+      state.draft = deepClone(reply.data.config);
+      state.configError = '';
+      showToast(t('savedOk'), false);
+      refreshDisplayTimestamps();
+      return true;
+    } finally {
+      state.saving = false;
+      // The toast above rendered the Save button while `saving` was still set.
+      if (!state.disposed) renderPane();
     }
-    state.serverConfig = deepClone(reply.data.config);
-    state.draft = deepClone(reply.data.config);
-    state.configError = '';
-    showToast(t('savedOk'), false);
-    refreshDisplayTimestamps();
-    return true;
   }
 
   async function resetConfig() {
+    if (state.saving || state.busyAction) return;
     if (!window.confirm(t('resetConfirm'))) return;
-    const reply = await bridgeCall('reset_config', {});
-    if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
-      showToast((reply && reply.data && reply.data.error) || t('actionFailed'), true);
-      return;
+    state.saving = true;
+    try {
+      const reply = await bridgeCall('reset_config', {});
+      if (state.disposed) return;
+      if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
+        showToast((reply && reply.data && reply.data.error) || t('actionFailed'), true);
+        return;
+      }
+      state.stateReqSeq += 1; // discard state snapshots requested before this reset
+      state.serverConfig = deepClone(reply.data.config);
+      state.draft = deepClone(reply.data.config);
+      state.configError = '';
+      showToast(t('resetOk'), false);
+      refreshDisplayTimestamps();
+    } finally {
+      state.saving = false;
+      if (!state.disposed) renderPane();
     }
-    state.serverConfig = deepClone(reply.data.config);
-    state.draft = deepClone(reply.data.config);
-    state.configError = '';
-    showToast(t('resetOk'), false);
-    refreshDisplayTimestamps();
   }
 
   function applyQuickPreset(presetName) {
@@ -1106,76 +1171,9 @@
     showToast(t('presetApplied'), false);
   }
 
-  async function runTwoStepPrune(removeAll) {
-    if (state.busyAction) return;
-    if (!removeAll && isDirty()) {
-      const ok = await saveConfig();
-      if (!ok) return;
-    }
-    state.busyAction = true;
-    renderPane();
-    let previewStats = null;
-    try {
-      const reply = await bridgeCall(
-        'dispatch_action',
-        {
-          action: 'preview_prune',
-          params: removeAll ? { remove_all: true } : {},
-        },
-        20000
-      );
-      if (!reply || !reply.ok || !reply.data || !reply.data.ok || !reply.data.result || !reply.data.result.stats) {
-        const msg =
-          (reply && reply.data && (reply.data.error || (reply.data.result && reply.data.result.message))) ||
-          t('actionFailed');
-        showToast(`${t('actionFailed')}: ${msg}`, true);
-        return;
-      }
-      previewStats = reply.data.result.stats;
-    } finally {
-      state.busyAction = false;
-      renderPane();
-    }
-
-    const wouldPrune = Number(previewStats.would_prune || 0);
-    const wouldKeep = Number(previewStats.would_keep || 0);
-    const prot = Number(previewStats.protected || 0);
-    const total = Number(previewStats.total_alive || 0);
-    if (wouldPrune <= 0) {
-      showToast(`${t('pruneNoneFound')} (${wouldKeep} / ${total}, protected=${prot}).`, false);
-      return;
-    }
-
-    const reasonPairs = Object.entries(previewStats.reasons || {})
-      .map(([k, v]) => `${k}: ${v}`)
-      .join(', ');
-    const lines = [
-      t('pruneConfirmHeader'),
-      '',
-      t('pruneConfirmStats')
-        .replace('{prune}', String(wouldPrune))
-        .replace('{keep}', String(wouldKeep))
-        .replace('{prot}', String(prot))
-        .replace('{total}', String(total)),
-    ];
-    if (reasonPairs) {
-      lines.push(t('pruneConfirmReasons').replace('{reasons}', reasonPairs));
-    }
-    lines.push('', t('pruneConfirmAsk'));
-    if (!window.confirm(lines.join('\n'))) {
-      return;
-    }
-
-    await runAction(removeAll ? 'remove_imported' : 'prune_filtered', {});
-  }
-
-  async function runAction(action, extraParams = {}) {
-    if (state.busyAction) return;
-    if (action === 'apply_existing' && isDirty()) {
-      const ok = await saveConfig();
-      if (!ok) return;
-    }
-    state.busyAction = true;
+  // Runs one action request and reports its outcome. The caller holds `busyAction`
+  // and refreshes afterwards.
+  async function _executeActionLocked(action, extraParams = {}) {
     showToast(t('actionRunning'), false);
 
     const params = Object.assign({}, extraParams);
@@ -1197,25 +1195,111 @@
       }
     }
 
+    const reply = await bridgeCall('dispatch_action', { action, params }, 35000);
+    if (state.disposed) return;
+    if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
+      const msg =
+        (reply && reply.data && (reply.data.error || (reply.data.result && reply.data.result.message))) ||
+        t('actionFailed');
+      showToast(`${t('actionFailed')}: ${msg}`, true);
+    } else if (reply.data.pending) {
+      showToast(t('actionQueued'), false);
+    } else {
+      const detail =
+        (reply.data.result && reply.data.result.message) || reply.data.message || action;
+      showToast(`${t('actionDone')}: ${detail}`, false);
+    }
+  }
+
+  async function runTwoStepPrune(removeAll) {
+    if (state.busyAction || state.saving) return;
+    state.busyAction = true;
+    renderPane();
+    let executed = false;
     try {
-      const reply = await bridgeCall('dispatch_action', { action, params }, 35000);
-      if (!reply || !reply.ok || !reply.data || !reply.data.ok) {
+      if (!removeAll && isDirty()) {
+        const ok = await saveConfig(true);
+        if (!ok) return;
+      }
+      const reply = await bridgeCall(
+        'dispatch_action',
+        {
+          action: 'preview_prune',
+          params: removeAll ? { remove_all: true } : {},
+        },
+        20000
+      );
+      if (state.disposed) return;
+      if (!reply || !reply.ok || !reply.data || !reply.data.ok || !reply.data.result || !reply.data.result.stats) {
         const msg =
           (reply && reply.data && (reply.data.error || (reply.data.result && reply.data.result.message))) ||
           t('actionFailed');
         showToast(`${t('actionFailed')}: ${msg}`, true);
-      } else if (reply.data.pending) {
-        showToast(t('actionQueued'), false);
-      } else {
-        const detail =
-          (reply.data.result && reply.data.result.message) || reply.data.message || action;
-        showToast(`${t('actionDone')}: ${detail}`, false);
+        return;
       }
+      const previewStats = reply.data.result.stats;
+
+      const wouldPrune = Number(previewStats.would_prune || 0);
+      const wouldKeep = Number(previewStats.would_keep || 0);
+      const prot = Number(previewStats.protected || 0);
+      const total = Number(previewStats.total_alive || 0);
+      if (wouldPrune <= 0) {
+        showToast(`${t('pruneNoneFound')} (${wouldKeep} / ${total}, protected=${prot}).`, false);
+        return;
+      }
+
+      const reasonPairs = Object.entries(previewStats.reasons || {})
+        .map(([k, v]) => `${k}: ${v}`)
+        .join(', ');
+      const lines = [
+        t('pruneConfirmHeader'),
+        '',
+        t('pruneConfirmStats')
+          .replace('{prune}', String(wouldPrune))
+          .replace('{keep}', String(wouldKeep))
+          .replace('{prot}', String(prot))
+          .replace('{total}', String(total)),
+      ];
+      if (reasonPairs) {
+        lines.push(t('pruneConfirmReasons').replace('{reasons}', reasonPairs));
+      }
+      lines.push('', t('pruneConfirmAsk'));
+      if (!window.confirm(lines.join('\n'))) {
+        return;
+      }
+
+      executed = true;
+      await _executeActionLocked(removeAll ? 'remove_imported' : 'prune_filtered', {});
     } finally {
       state.busyAction = false;
-      await loadState(true);
-      await loadImported();
-      refreshDisplayTimestamps();
+      if (!state.disposed) {
+        if (executed) {
+          await loadState(true);
+          await loadImported();
+          refreshDisplayTimestamps();
+        } else {
+          renderPane();
+        }
+      }
+    }
+  }
+
+  async function runAction(action, extraParams = {}) {
+    if (state.busyAction || state.saving) return;
+    state.busyAction = true;
+    try {
+      if (action === 'apply_existing' && isDirty()) {
+        const ok = await saveConfig(true);
+        if (!ok) return;
+      }
+      await _executeActionLocked(action, extraParams);
+    } finally {
+      state.busyAction = false;
+      if (!state.disposed) {
+        await loadState(true);
+        await loadImported();
+        refreshDisplayTimestamps();
+      }
     }
   }
 
@@ -1281,6 +1365,20 @@
     const ver = btn.querySelector('.cs-nav-ver');
     if (lbl) lbl.textContent = t('navLabel');
     if (ver) ver.textContent = `v${BRIDGE_VERSION}`;
+  }
+
+  // Sync problems the daemon reports in its status file. All fields are optional: an older
+  // daemon, or a value of the wrong type, yields no notice.
+  function describeSyncProblems(raw) {
+    const stats = (raw && raw.last_sync_stats) || {};
+    const count = (v) => (Number.isInteger(v) && v > 0 ? v : 0);
+    const skipped = count(stats.skipped_cap);
+    const evicted = count(stats.evicted);
+    const limit = [];
+    if (skipped) limit.push(t('limitReached').replace('{n}', String(skipped)));
+    if (evicted) limit.push(t('limitEvicted').replace('{n}', String(evicted)));
+    const err = raw && typeof raw.sync_error === 'string' ? raw.sync_error.trim() : '';
+    return { error: err ? t('syncErrorPrefix') + err : '', limit: limit.join(' ') };
   }
 
   function renderPane() {
@@ -1354,6 +1452,9 @@
     if (state.configError) {
       wrap.appendChild(el('div', 'cs-alert', state.configError));
     }
+    const problems = describeSyncProblems(st.raw);
+    if (problems.error) wrap.appendChild(el('div', 'cs-alert', problems.error));
+    if (problems.limit) wrap.appendChild(el('div', 'cs-alert warn', problems.limit));
 
     // Stats strip
     const sum = state.summary || {};
@@ -1879,7 +1980,8 @@
       });
       const saveBtn = el('button', 'cs-btn cs-btn-primary', t('saveApply'));
       saveBtn.type = 'button';
-      saveBtn.addEventListener('click', saveConfig);
+      saveBtn.disabled = state.busyAction || state.saving;
+      saveBtn.addEventListener('click', () => saveConfig(false));
       acts.appendChild(discBtn);
       acts.appendChild(saveBtn);
       saveBar.appendChild(acts);
@@ -1907,7 +2009,7 @@
       if (!state.pollTimer) {
         state.pollTimer = setInterval(() => {
           if (!state.disposed && state.tabOpen && document.visibilityState === 'visible') {
-            loadState(true);
+            loadState(true, true);
           }
         }, 5000);
       }
@@ -1915,6 +2017,44 @@
       clearInterval(state.pollTimer);
       state.pollTimer = null;
     }
+  }
+
+  // The first section of the native navigation: the list of entries that follows a section
+  // heading. Entries outside a section do not count ("Provide Feedback" stays visible while
+  // Settings Search hides the sections), so during a search there is no group to mount in.
+  function findFirstNavGroup(sidebar) {
+    const listRoot = sidebar.firstElementChild;
+    if (!listRoot) return null;
+    return (
+      Array.from(listRoot.children).find((child) => {
+        if (!child.querySelector('[data-testid^="settings-nav-item-"]')) return false;
+        const heading = child.previousElementSibling;
+        return child.classList.contains('flex-col') || Boolean(heading && heading.querySelector('h1, h2'));
+      }) || null
+    );
+  }
+
+  // Keep our nodes in one fixed place whatever order the plugins mount in: right after the
+  // native entries and the shared divider, before other plugins' nodes (the only children
+  // with an id). Nodes already in place are not touched, so a scan never triggers itself.
+  function placeInNavGroup(group, divider, navWrap) {
+    const own = divider ? [divider, navWrap] : [navWrap];
+    const rest = Array.from(group.children).filter((n) => n !== divider && n !== navWrap);
+    const sharedAt = rest.findIndex((n) => n.id === 'ag-settings-nav-divider');
+    const foreignAt = rest.findIndex((n) => n.id);
+    const at = sharedAt >= 0 ? sharedAt + 1 : foreignAt >= 0 ? foreignAt : rest.length;
+    const wanted = [...rest.slice(0, at), ...own, ...rest.slice(at)];
+    if (wanted.every((n, i) => group.children[i] === n)) return;
+    for (const n of own) group.insertBefore(n, rest[at] || null);
+  }
+
+  function unbindSidebar() {
+    if (state.activeSidebar && state.boundSidebarNav) {
+      state.activeSidebar.removeEventListener('click', state.boundSidebarNav, true);
+      state.activeSidebar.removeEventListener('keydown', state.boundSidebarNav, true);
+    }
+    state.activeSidebar = null;
+    state.boundSidebarNav = null;
   }
 
   function tryMountInSettingsModal() {
@@ -1927,27 +2067,13 @@
     if (!dlg || !sidebar) {
       if (state.activeDlg) {
         state.activeDlg = null;
-        if (state.activeSidebar && state.boundSidebarClick) {
-          try {
-            state.activeSidebar.removeEventListener('click', state.boundSidebarClick, true);
-          } catch {
-            // Ignore
-          }
-        }
-        state.activeSidebar = null;
-        state.boundSidebarClick = null;
+        unbindSidebar();
         setTabOpen(false);
       }
       return;
     }
 
-    const listRoot = sidebar.firstElementChild;
-    const firstNavGroup =
-      listRoot &&
-      (Array.from(listRoot.children).find(
-        (child) => child.querySelector && child.querySelector('[data-testid^="settings-nav-item-"]')
-      ) ||
-        listRoot.children[1]);
+    const firstNavGroup = findFirstNavGroup(sidebar);
     const splitRow =
       sidebar.closest('.relative.flex.w-full.h-full') || dlg.querySelector('.relative.flex.w-full.h-full');
     const rightPane = splitRow && splitRow.children && splitRow.children[1];
@@ -1958,23 +2084,24 @@
     state.activeDlg = dlg;
     rightPane.setAttribute(ATTR_RIGHT, '1');
 
-    // Capture-phase click listener ensures clicking ANY native or third-party tab cleanly closes ours
+    // Capture-phase listeners ensure that ANY native or third-party navigation cleanly closes
+    // our tab: a click on another entry, or a Settings Search result chosen by click or Enter
     if (state.activeSidebar !== sidebar) {
-      if (state.activeSidebar && state.boundSidebarClick) {
-        try {
-          state.activeSidebar.removeEventListener('click', state.boundSidebarClick, true);
-        } catch {
-          // Ignore
-        }
-      }
+      unbindSidebar();
       state.activeSidebar = sidebar;
-      state.boundSidebarClick = (ev) => {
-        const btn = ev.target && ev.target.closest ? ev.target.closest('button') : null;
-        if (btn && btn.id !== NAV_BTN_ID && state.tabOpen) {
+      state.boundSidebarNav = (ev) => {
+        if (!state.tabOpen || !ev.target || !ev.target.closest) return;
+        if (ev.type === 'keydown') {
+          if (ev.key !== 'Enter' || ev.isComposing) return;
+          if (!ev.target.closest('[data-settings-search="true"]') || !sidebar.querySelector('[role="option"]')) return;
           setTabOpen(false);
+          return;
         }
+        const entry = ev.target.closest('button, [role="option"]');
+        if (entry && entry.id !== NAV_BTN_ID) setTabOpen(false);
       };
-      sidebar.addEventListener('click', state.boundSidebarClick, true);
+      sidebar.addEventListener('click', state.boundSidebarNav, true);
+      sidebar.addEventListener('keydown', state.boundSidebarNav, true);
     }
 
     // Add a subtle divider only when no existing plugin divider is present in the nav group
@@ -1982,13 +2109,11 @@
     let divider = document.getElementById(DIVIDER_ID);
     if (hasOtherDivider) {
       if (divider) divider.remove();
+      divider = null;
     } else {
       if (!divider) {
         divider = document.createElement('div');
         divider.id = DIVIDER_ID;
-      }
-      if (divider.parentElement !== firstNavGroup) {
-        firstNavGroup.appendChild(divider);
       }
     }
 
@@ -2016,9 +2141,7 @@
       });
       navWrap.appendChild(btn);
     }
-    if (navWrap.parentElement !== firstNavGroup) {
-      firstNavGroup.appendChild(navWrap);
-    }
+    placeInNavGroup(firstNavGroup, divider, navWrap);
 
     let pane = document.getElementById(PANE_ID);
     if (!pane) {
@@ -2044,13 +2167,20 @@
     }, delayMs);
   }
 
+  function scheduleSecondaryScan(delayMs) {
+    if (state.disposed) return;
+    if (state.secondaryScanTimer) clearTimeout(state.secondaryScanTimer);
+    state.secondaryScanTimer = setTimeout(() => {
+      state.secondaryScanTimer = null;
+      if (!state.disposed) tryMountInSettingsModal();
+    }, delayMs);
+  }
+
   const onDocClick = (ev) => {
     if (state.disposed) return;
     if (ev.target && ev.target.closest && ev.target.closest('[data-testid="settings-button"]')) {
       scheduleScan(50);
-      setTimeout(() => {
-        if (!state.disposed) tryMountInSettingsModal();
-      }, 180);
+      scheduleSecondaryScan(180);
     }
   };
 
@@ -2058,9 +2188,7 @@
     if (state.disposed || state.activeDlg || !ev || ev.isComposing || ev.altKey) return;
     if ((ev.metaKey || ev.ctrlKey) && (ev.key === ',' || ev.code === 'Comma')) {
       scheduleScan(80);
-      setTimeout(() => {
-        if (!state.disposed) tryMountInSettingsModal();
-      }, 220);
+      scheduleSecondaryScan(220);
     }
   };
 
@@ -2211,25 +2339,33 @@
     scheduleSidebarTimestampApply(20);
   }
 
-  async function refreshDisplayTimestamps() {
-    if (state.disposed) return;
-    const reply = await bridgeCall('get_display_timestamps', {}, 8000);
-    if (state.disposed || !reply || !reply.ok || !reply.data) return;
-    const d = reply.data;
-    state.tsEnabled = Boolean(d.enabled);
-    state.tsSortToBottom = Boolean(d.sort_to_bottom);
-    state.tsMap = d.map && typeof d.map === 'object' ? d.map : {};
-    ensureSidebarObserver();
-    applySidebarTimestamps();
+  async function refreshDisplayTimestamps(fromPoll = false) {
+    if (state.disposed || (fromPoll && state.inFlightTs)) return;
+    const reqSeq = ++state.tsReqSeq;
+    state.inFlightTs = true;
+    try {
+      const reply = await bridgeCall('get_display_timestamps', {}, 8000);
+      if (state.disposed || reqSeq !== state.tsReqSeq || !reply || !reply.ok || !reply.data) return;
+      const d = reply.data;
+      state.tsEnabled = Boolean(d.enabled);
+      state.tsSortToBottom = Boolean(d.sort_to_bottom);
+      state.tsMap = d.map && typeof d.map === 'object' ? d.map : {};
+      ensureSidebarObserver();
+      applySidebarTimestamps();
+    } finally {
+      if (reqSeq === state.tsReqSeq) {
+        state.inFlightTs = false;
+      }
+    }
   }
 
   function startSidebarTimestampSync() {
     ensureSidebarObserver();
-    refreshDisplayTimestamps();
+    refreshDisplayTimestamps(false);
     if (!state.tsSyncTimer) {
       state.tsSyncTimer = setInterval(() => {
         if (!state.disposed && document.visibilityState === 'visible') {
-          refreshDisplayTimestamps();
+          refreshDisplayTimestamps(true);
         }
       }, 15000);
     }
@@ -2242,22 +2378,39 @@
     }
   }
 
+  function handleRootDomMutation() {
+    if (state.disposed) return;
+    ensureSidebarObserver();
+    if (state.activeDlg) {
+      const navOk = document.getElementById(NAV_WRAP_ID);
+      const paneOk = document.getElementById(PANE_ID);
+      const twoDividers =
+        document.getElementById(DIVIDER_ID) && document.getElementById('ag-settings-nav-divider');
+      if (
+        !state.activeDlg.isConnected ||
+        !navOk ||
+        !navOk.isConnected ||
+        !paneOk ||
+        !paneOk.isConnected ||
+        twoDividers
+      ) {
+        scheduleScan(60);
+      }
+      return;
+    }
+    if (document.querySelector('[data-testid="settings-sidebar"]')) {
+      scheduleScan(60);
+    }
+  }
+
   const observer =
     typeof MutationObserver !== 'undefined'
       ? new MutationObserver(() => {
-          if (state.disposed) return;
-          ensureSidebarObserver();
-          if (state.activeDlg) {
-            const navOk = document.getElementById(NAV_WRAP_ID);
-            const paneOk = document.getElementById(PANE_ID);
-            if (!state.activeDlg.isConnected || !navOk || !navOk.isConnected || !paneOk || !paneOk.isConnected) {
-              scheduleScan(60);
-            }
-            return;
-          }
-          if (document.querySelector('[data-testid="settings-sidebar"]')) {
-            scheduleScan(60);
-          }
+          if (state.disposed || state.rootMutationTimer) return;
+          state.rootMutationTimer = setTimeout(() => {
+            state.rootMutationTimer = null;
+            handleRootDomMutation();
+          }, 120);
         })
       : null;
 
@@ -2270,12 +2423,38 @@
   window.__cliSyncModalVersion = BRIDGE_VERSION;
   window.__cliSyncModalCleanup = () => {
     state.disposed = true;
-    if (state.scanTimer) clearTimeout(state.scanTimer);
-    if (state.pollTimer) clearInterval(state.pollTimer);
-    if (state.toastTimer) clearTimeout(state.toastTimer);
-    if (state.tsSyncTimer) clearInterval(state.tsSyncTimer);
-    if (state.tsTickTimer) clearInterval(state.tsTickTimer);
-    if (state.sidebarApplyTimer) clearTimeout(state.sidebarApplyTimer);
+    if (state.scanTimer) {
+      clearTimeout(state.scanTimer);
+      state.scanTimer = null;
+    }
+    if (state.secondaryScanTimer) {
+      clearTimeout(state.secondaryScanTimer);
+      state.secondaryScanTimer = null;
+    }
+    if (state.rootMutationTimer) {
+      clearTimeout(state.rootMutationTimer);
+      state.rootMutationTimer = null;
+    }
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+    if (state.toastTimer) {
+      clearTimeout(state.toastTimer);
+      state.toastTimer = null;
+    }
+    if (state.tsSyncTimer) {
+      clearInterval(state.tsSyncTimer);
+      state.tsSyncTimer = null;
+    }
+    if (state.tsTickTimer) {
+      clearInterval(state.tsTickTimer);
+      state.tsTickTimer = null;
+    }
+    if (state.sidebarApplyTimer) {
+      clearTimeout(state.sidebarApplyTimer);
+      state.sidebarApplyTimer = null;
+    }
     if (state.sidebarObserver) {
       state.sidebarObserver.disconnect();
       state.sidebarObserver = null;
@@ -2296,13 +2475,8 @@
     if (observer) observer.disconnect();
     document.removeEventListener('click', onDocClick, true);
     window.removeEventListener('keydown', onKeyDown, true);
-    if (state.activeSidebar && state.boundSidebarClick) {
-      try {
-        state.activeSidebar.removeEventListener('click', state.boundSidebarClick, true);
-      } catch {
-        // Ignore
-      }
-    }
+    unbindSidebar();
+    state.activeDlg = null;
     for (const id of [STYLE_ID, DIVIDER_ID, NAV_WRAP_ID, PANE_ID]) {
       const node = document.getElementById(id);
       if (node) node.remove();
