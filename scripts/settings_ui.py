@@ -1550,6 +1550,20 @@ class SettingsStore:
                     "message": "Action was claimed by running sync sidecar at the timeout boundary.",
                 }
 
+            if is_lock_held(self.watch_lock_path):
+                # The daemon is alive, just busy. A child process writing next to it would import the
+                # same conversations a second time, as clones neither import map keeps track of.
+                return HTTPStatus.SERVICE_UNAVAILABLE, {
+                    "ok": False,
+                    "via": "sidecar",
+                    "request_id": request_id,
+                    "action": action,
+                    "error": (
+                        "The sync sidecar is still running and busy, so it did not take the request in time. "
+                        "Nothing was changed; please try again in a moment."
+                    ),
+                }
+
             if self.allow_cli_fallback:
                 fb = self._run_cli_fallback(action, params)
                 code = HTTPStatus.OK if fb.get("ok") else HTTPStatus.SERVICE_UNAVAILABLE

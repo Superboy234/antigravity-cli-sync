@@ -1184,5 +1184,63 @@ class RequestBodyHardeningTests(_IsolatedServerCase):
                 self.assertEqual(sock.recv(65536), b"")
 
 
+class FallbackWhileDaemonRunsTests(_IsolatedStoreCase):
+    """A child `--apply` next to a live watch daemon creates duplicate, untracked clones."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.fallbacks: List[str] = []
+
+        def _fake_fallback(action: str, _params: Dict[str, Any]) -> Dict[str, Any]:
+            self.fallbacks.append(action)
+            return {"ok": True, "via": "cli_fallback"}
+
+        self.store.allow_cli_fallback = True
+        self.store._run_cli_fallback = _fake_fallback  # type: ignore[method-assign]
+
+    def test_no_fallback_while_the_watch_lock_is_held(self) -> None:
+        import cli_to_app_sync
+
+        # The daemon's own lock class: this is what a busy daemon looks like from the outside.
+        daemon_lock = cli_to_app_sync.SingleInstanceLock(self.app_dir / cli_to_app_sync.WATCH_LOCK_FILENAME)
+        self.assertTrue(daemon_lock.acquire())
+        try:
+            for action in ("sync_now", "remove_imported"):
+                code, resp = self.store.dispatch_action({"action": action})
+                self.assertEqual(code, 503)
+                self.assertFalse(resp["ok"])
+                self.assertIn("still running", resp["error"])
+                self.assertEqual(resp["action"], action)
+            self.assertEqual(self.fallbacks, [], "a second writer was started next to the live daemon")
+            # Withdrawn, not left behind to run unexpectedly much later.
+            self.assertFalse(self.store.action_request_path.exists())
+            self.assertFalse(self.store.action_queue_dir.exists())
+        finally:
+            daemon_lock.release()
+
+        # The lock file stays on disk after the daemon is gone; only a held lock may block the fallback.
+        self.assertTrue(self.store.watch_lock_path.exists())
+        code, resp = self.store.dispatch_action({"action": "sync_now"})
+        self.assertEqual((code, resp["via"]), (200, "cli_fallback"))
+        self.assertEqual(self.fallbacks, ["sync_now"])
+
+    def test_lock_is_probed_after_the_pickup_window(self) -> None:
+        # The daemon comes up while we are still waiting for a pickup.
+        holder = settings_ui.CrossProcessFileLock(self.store.watch_lock_path, wait_seconds=30.0)
+        self.addCleanup(holder.release)
+        real_find = self.store._find_completed_action
+
+        def _find(request_id: str) -> Optional[Dict[str, Any]]:
+            if holder._handle is None:
+                self.assertTrue(holder.acquire())
+            return real_find(request_id)
+
+        self.store._find_completed_action = _find  # type: ignore[method-assign]
+        code, resp = self.store.dispatch_action({"action": "sync_now"})
+        self.assertEqual(code, 503)
+        self.assertIn("still running", resp["error"])
+        self.assertEqual(self.fallbacks, [])
+
+
 if __name__ == "__main__":
     unittest.main()
