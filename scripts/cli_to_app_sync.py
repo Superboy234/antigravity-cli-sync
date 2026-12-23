@@ -71,6 +71,8 @@ IMPORT_MAP_FILENAME = "cli_import_map.json"
 CONFIG_GONE_GRACE_SECONDS = 0.3
 # Actions that would apply the defaults to everything if the config file cannot be used
 CONFIG_DEPENDENT_ACTIONS = frozenset({"sync_now", "apply_existing", "apply_sort_to_bottom", "prune_filtered"})
+WRITE_LOCK_FILENAME = "cli_sync_write.lock"
+WRITER_WAIT_SECONDS = 20.0
 LEFTOVERS_FILENAME = "cli_sync_leftovers.json"  # App copies that could not be deleted yet
 WATCH_LOCK_FILENAME = "cli_sync_watch.lock"
 
@@ -1101,6 +1103,26 @@ class SingleInstanceLock:
 
     def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
         self.release()
+
+
+class SyncBusyError(RuntimeError):
+    """Another process is changing the App store right now; nothing was changed."""
+
+
+@contextlib.contextmanager
+def _only_writer(app_dir: Path) -> Iterator[None]:
+    """Hold the write lock for one pass or action.
+
+    Each writer loads the import map, works, and saves it. Two at the same time (a manual run
+    beside the daemon) import the same conversation twice, and one of them loses its entries.
+    """
+    lock = SingleInstanceLock(app_dir / WRITE_LOCK_FILENAME)
+    if not lock.acquire(wait_seconds=WRITER_WAIT_SECONDS):
+        raise SyncBusyError("Another sync is still running; nothing was changed. Please try again later.")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def is_conversation_locked(presence_dir: Path, conv_id: str) -> bool:
@@ -2676,11 +2698,14 @@ def run_batch_action(
     hot_reload: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Run a batch action; an unusable import map becomes an error result with nothing changed."""
+    app_dir = gemini_dir / "antigravity"
+    read_only = action == "preview_prune" or bool((params or {}).get("dry_run")) or not app_dir.exists()
     try:
-        return _run_batch_action(
-            action=action, gemini_dir=gemini_dir, cfg=cfg, params=params, hot_reload=hot_reload
-        )
-    except ImportMapError as exc:
+        with contextlib.nullcontext() if read_only else _only_writer(app_dir):
+            return _run_batch_action(
+                action=action, gemini_dir=gemini_dir, cfg=cfg, params=params, hot_reload=hot_reload
+            )
+    except (ImportMapError, SyncBusyError) as exc:
         print(f"[ERROR] Action '{action}' not run: {exc}", flush=True)
         return {"status": "error", "message": str(exc), "stats": {}}
 
@@ -3331,7 +3356,15 @@ def _dir_signature(directory: Path) -> Tuple[Tuple[str, int, int], ...]:
         return ()
 
 
-def run_sync_pass(
+def run_sync_pass(*, gemini_dir: Path, do_apply: bool, **options: Any) -> Dict[str, int]:
+    """Run one pass (options: see `_run_sync_pass`); only one process may apply changes at a time."""
+    if not do_apply or not (gemini_dir / "antigravity-cli" / "conversations").exists():
+        return _run_sync_pass(gemini_dir=gemini_dir, do_apply=do_apply, **options)
+    with _only_writer(gemini_dir / "antigravity"):
+        return _run_sync_pass(gemini_dir=gemini_dir, do_apply=do_apply, **options)
+
+
+def _run_sync_pass(
     *,
     gemini_dir: Path,
     do_apply: bool,
@@ -4608,7 +4641,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             """Run one pass without letting a failure kill the daemon; returns `(stats, error)`."""
             try:
                 result = run_sync_pass(cache=sync_cache, **kwargs)
-            except ImportMapError as exc:
+            except (ImportMapError, SyncBusyError) as exc:
                 err: Optional[str] = str(exc)
             except Exception as exc:
                 err = f"Unexpected {type(exc).__name__}: {exc}"
@@ -4791,7 +4824,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             config=eff_cfg,
             ignore_disabled=bool(args.force),
         )
-    except ImportMapError as exc:
+    except (ImportMapError, SyncBusyError) as exc:
         print(f"[ERROR] {exc}", flush=True)
         return 1
     return 0
