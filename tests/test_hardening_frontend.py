@@ -333,13 +333,15 @@ function readUi(name) {
   return fs.readFileSync(path.join(UI_DIR, name), 'utf8');
 }
 
+// `self` is the page's own `window` as its scripts see it. Node hands a context its
+// global proxy whenever a global property holds the sandbox object, so identity
+// checks against `window` must use this value and not `win`.
 function loadPreload({ framed = true } = {}) {
   const doc = makeDocument({ autoCreate: false });
   const win = makeEventTarget({});
-  const parent = framed ? makeEventTarget({ name: 'host' }) : win;
   Object.assign(win, {
     document: doc,
-    parent,
+    parent: framed ? makeEventTarget({ name: 'host' }) : win,
     location: { search: '' },
     Headers,
     URLSearchParams,
@@ -347,13 +349,14 @@ function loadPreload({ framed = true } = {}) {
     console,
   });
   win.window = win;
-  vm.runInContext(readUi('preload_fallback.js'), vm.createContext(win), {
-    filename: 'preload_fallback.js',
-  });
+  const context = vm.createContext(win);
+  const self = vm.runInContext('window', context);
+  vm.runInContext(readUi('preload_fallback.js'), context, { filename: 'preload_fallback.js' });
   return {
     win,
+    self,
     doc,
-    parent,
+    parent: framed ? win.parent : self,
     props: doc.documentElement.style._props,
     post(source, data) {
       win.dispatch('message', { source, data });
@@ -663,6 +666,94 @@ class HarnessSmokeTests(NodeScenarioTestCase):
             assert.strictEqual(inj.observers.filter((o) => o.connected).length, 1, 'root observer attached');
             inj.win.__cliSyncModalCleanup();
             assert.strictEqual(inj.win.__cliSyncModalCleanup, undefined);
+            """
+        )
+
+
+class PreloadThemeMessageTests(NodeScenarioTestCase):
+    """ui/preload_fallback.js applies host theme variables from `message` events."""
+
+    def test_theme_message_from_a_foreign_or_missing_source_is_ignored(self) -> None:
+        self.run_scenario(
+            r"""
+            const page = h.loadPreload({ framed: true });
+            const msg = (vars) => ({ type: 'theme-change', payload: { cssVariables: vars } });
+
+            page.post(null, msg({ '--background': '#000000' }));
+            assert.strictEqual(page.props.size, 0, 'a message without a source must be ignored');
+
+            const stranger = { name: 'another-frame' };
+            page.post(stranger, msg({ '--background': '#000000' }));
+            assert.strictEqual(page.props.size, 0, 'a message from a foreign window must be ignored');
+
+            page.post(page.parent, msg({ '--background': '#111111' }));
+            assert.strictEqual(page.props.get('--background'), '#111111', 'the embedding host is trusted');
+            """
+        )
+
+    def test_top_level_page_still_accepts_messages_from_itself(self) -> None:
+        self.run_scenario(
+            r"""
+            const page = h.loadPreload({ framed: false });
+            assert.strictEqual(page.parent, page.self, 'a top-level window is its own parent');
+            page.post(page.self, { type: 'theme-change', payload: { cssVariables: { '--foreground': '#eeeeee' } } });
+            assert.strictEqual(page.props.get('--foreground'), '#eeeeee');
+
+            page.post({ name: 'opener-or-popup' }, { type: 'theme-change', payload: { cssVariables: { '--foreground': '#000000' } } });
+            assert.strictEqual(page.props.get('--foreground'), '#eeeeee', 'other windows stay untrusted');
+            """
+        )
+
+    def test_theme_message_only_applies_well_formed_custom_properties(self) -> None:
+        self.run_scenario(
+            r"""
+            const page = h.loadPreload({ framed: true });
+            const vars = {
+              '--ok': '#123456',
+              '--also_ok-2': 'rgb(1, 2, 3)',
+              'color': 'red',
+              '--bad name': 'x',
+              '--bad;name': 'x',
+              '--': 'x',
+              ['--' + 'n'.repeat(65)]: 'x',
+              '--too-long-value': 'v'.repeat(257),
+              '--not-a-string': 42,
+              '--max-length-value': 'v'.repeat(256),
+            };
+            page.post(page.parent, { type: 'theme-change', payload: { cssVariables: vars } });
+            assert.deepStrictEqual(
+              [...page.props.keys()].sort(),
+              ['--also_ok-2', '--max-length-value', '--ok'],
+              'only --name tokens with short string values may reach the style attribute'
+            );
+            """
+        )
+
+    def test_theme_message_applies_a_bounded_number_of_variables(self) -> None:
+        self.run_scenario(
+            r"""
+            const page = h.loadPreload({ framed: true });
+            const vars = {};
+            for (let i = 0; i < 400; i += 1) vars[`--v${i}`] = String(i);
+            page.post(page.parent, { type: 'theme-change', payload: { cssVariables: vars } });
+            assert.strictEqual(page.props.size, 256, 'at most 256 variables per message');
+            assert.strictEqual(page.props.get('--v0'), '0');
+            assert.strictEqual(page.props.has('--v399'), false);
+            """
+        )
+
+    def test_malformed_theme_payloads_are_ignored_without_throwing(self) -> None:
+        self.run_scenario(
+            r"""
+            const page = h.loadPreload({ framed: true });
+            for (const data of [null, undefined, 'theme-change', 42, {}, { type: 'theme-change' },
+                                { type: 'theme-change', payload: null },
+                                { type: 'theme-change', payload: { cssVariables: null } },
+                                { type: 'theme-change', payload: { cssVariables: 'nope' } }]) {
+              page.post(page.parent, data);
+            }
+            assert.strictEqual(page.props.size, 0);
+            assert.strictEqual(typeof page.win.sidecar.fetch, 'function', 'fallback bridge stays installed');
             """
         )
 

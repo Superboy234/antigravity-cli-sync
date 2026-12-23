@@ -25,13 +25,30 @@
     return meta ? (meta.getAttribute('content') || '').trim() : '';
   }
 
+  const CSS_VAR_NAME_RE = /^--[a-zA-Z0-9_-]{1,64}$/;
+  const MAX_THEME_VARS = 256;
+  const MAX_THEME_VAL_LEN = 256;
+
   window.addEventListener('message', (event) => {
+    // Theme updates may only come from the embedding host (or this window itself when
+    // opened top-level); any other frame or opener could otherwise restyle the page.
+    if (!event.source || (event.source !== window.parent && event.source !== window)) {
+      return;
+    }
     if (event.data && event.data.type === 'theme-change') {
       const vars = event.data.payload && event.data.payload.cssVariables;
       if (vars && typeof vars === 'object') {
+        let applied = 0;
         for (const [key, value] of Object.entries(vars)) {
-          if (typeof key === 'string' && key.startsWith('--') && typeof value === 'string') {
+          if (applied >= MAX_THEME_VARS) break;
+          if (
+            typeof key === 'string' &&
+            CSS_VAR_NAME_RE.test(key) &&
+            typeof value === 'string' &&
+            value.length <= MAX_THEME_VAL_LEN
+          ) {
             document.documentElement.style.setProperty(key, value);
+            applied += 1;
           }
         }
       }
