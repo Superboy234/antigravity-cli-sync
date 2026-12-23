@@ -694,7 +694,14 @@ function mountSettings(doc, { h1 = 'Settings', search = true, feedback = true } 
   const rightPane = node('div', '', split);
   node('div', 'native-content', rightPane);
   const scroll = node('div', 'flex-1 flex flex-col gap-1 pb-3 overflow-y-auto', sidebar);
-  if (search) node('input', '', node('div', 'px-2', scroll));
+  let input = null;
+  let results = null;
+  if (search) {
+    const box = node('div', 'flex flex-col gap-1', scroll);
+    input = node('input', '', box, 'settings-search-input');
+    input.setAttribute('data-settings-search', 'true');
+    results = node('ul', '', box, 'settings-search-results');
+  }
   const spacer = node('div', 'flex-1', scroll);
   if (feedback) navItem('Provide Feedback', scroll);
   node('button', 'mx-2', node('div', 'flex flex-col border-t', sidebar), 'settings-nav-item-Account');
@@ -704,7 +711,19 @@ function mountSettings(doc, { h1 = 'Settings', search = true, feedback = true } 
     sidebar,
     scroll,
     rightPane,
+    input,
     groups: [],
+    // Type a query: the sections go away and `names` are offered as results.
+    search(names) {
+      ui.removeNav();
+      results.textContent = '';
+      return names.map((name) => {
+        const li = node('li', '', results);
+        li.setAttribute('role', 'option');
+        li.textContent = name;
+        return li;
+      });
+    },
     removeNav() {
       for (const n of rendered) n.remove();
       rendered = [];
@@ -2116,7 +2135,7 @@ class ModalInjectorLifecycleTests(NodeScenarioTestCase):
             assert.strictEqual(ui.rightPane.hasAttribute('data-cli-sync-right-pane'), false);
             assert.strictEqual(st.activeDlg, null, 'the disposed instance does not retain the dialog');
             assert.strictEqual(st.activeSidebar, null);
-            assert.strictEqual(st.boundSidebarClick, null);
+            assert.strictEqual(st.boundSidebarNav, null);
         """,
         "injecting_again_replaces_the_previous_instance": r"""
             const inj = h.loadInjector();
@@ -2210,6 +2229,39 @@ class ModalInjectorSettingsNavTests(NodeScenarioTestCase):
             assert.strictEqual(inj.api.state.tabOpen, true);
             assert.strictEqual(ui.dialog.getAttribute('data-cli-sync-settings-open'), '1');
             assert.strictEqual(inj.pane().parentElement, ui.rightPane);
+        """,
+        "choosing_a_search_result_uncovers_the_native_page": r"""
+            const setup = () => {
+              const inj = h.loadInjector();
+              const ui = inj.openSettings();
+              inj.settle();
+              ui.sidebar.querySelector('#cli-sync-settings-nav-btn').dispatch('click');
+              assert.strictEqual(inj.api.state.tabOpen, true);
+              return { inj, ui, open: () => inj.api.state.tabOpen };
+            };
+            const press = (t, key, extra) => t.ui.sidebar.dispatch('keydown', Object.assign({ target: t.ui.input, key }, extra));
+
+            const mouse = setup();
+            const [result] = mouse.ui.search(['Models']);
+            mouse.ui.sidebar.dispatch('click', { target: result }); // results are <li role="option">, not buttons
+            assert.strictEqual(mouse.open(), false, 'clicking a result must not leave our tab on top of it');
+            assert.strictEqual(mouse.ui.dialog.hasAttribute('data-cli-sync-settings-open'), false);
+
+            const keys = setup();
+            press(keys, 'Enter');
+            keys.ui.search([]);
+            press(keys, 'Enter');
+            assert.strictEqual(keys.open(), true, 'Enter without a result navigates nowhere');
+            keys.ui.search(['Models']);
+            press(keys, 'ArrowDown');
+            press(keys, 'Enter', { isComposing: true });
+            keys.ui.sidebar.dispatch('click', { target: keys.ui.input });
+            assert.strictEqual(keys.open(), true, 'typing in the search box keeps our tab open');
+            press(keys, 'Enter');
+            assert.strictEqual(keys.open(), false, 'Enter opens the highlighted result');
+
+            keys.inj.win.__cliSyncModalCleanup();
+            assert.strictEqual(keys.ui.sidebar.listenerCount('click') + keys.ui.sidebar.listenerCount('keydown'), 0);
         """,
         "order_does_not_depend_on_which_plugin_mounts_first": r"""
             const seen = new Set();

@@ -363,7 +363,7 @@
     toastTimer: null,
     activeDlg: null,
     activeSidebar: null,
-    boundSidebarClick: null,
+    boundSidebarNav: null,
     scanTimer: null,
     secondaryScanTimer: null,
     rootMutationTimer: null,
@@ -2019,6 +2019,15 @@
     for (const n of own) group.insertBefore(n, rest[at] || null);
   }
 
+  function unbindSidebar() {
+    if (state.activeSidebar && state.boundSidebarNav) {
+      state.activeSidebar.removeEventListener('click', state.boundSidebarNav, true);
+      state.activeSidebar.removeEventListener('keydown', state.boundSidebarNav, true);
+    }
+    state.activeSidebar = null;
+    state.boundSidebarNav = null;
+  }
+
   function tryMountInSettingsModal() {
     if (state.disposed) return;
     const sidebar = document.querySelector('[data-testid="settings-sidebar"]');
@@ -2029,15 +2038,7 @@
     if (!dlg || !sidebar) {
       if (state.activeDlg) {
         state.activeDlg = null;
-        if (state.activeSidebar && state.boundSidebarClick) {
-          try {
-            state.activeSidebar.removeEventListener('click', state.boundSidebarClick, true);
-          } catch {
-            // Ignore
-          }
-        }
-        state.activeSidebar = null;
-        state.boundSidebarClick = null;
+        unbindSidebar();
         setTabOpen(false);
       }
       return;
@@ -2054,23 +2055,24 @@
     state.activeDlg = dlg;
     rightPane.setAttribute(ATTR_RIGHT, '1');
 
-    // Capture-phase click listener ensures clicking ANY native or third-party tab cleanly closes ours
+    // Capture-phase listeners ensure that ANY native or third-party navigation cleanly closes
+    // our tab: a click on another entry, or a Settings Search result chosen by click or Enter
     if (state.activeSidebar !== sidebar) {
-      if (state.activeSidebar && state.boundSidebarClick) {
-        try {
-          state.activeSidebar.removeEventListener('click', state.boundSidebarClick, true);
-        } catch {
-          // Ignore
-        }
-      }
+      unbindSidebar();
       state.activeSidebar = sidebar;
-      state.boundSidebarClick = (ev) => {
-        const btn = ev.target && ev.target.closest ? ev.target.closest('button') : null;
-        if (btn && btn.id !== NAV_BTN_ID && state.tabOpen) {
+      state.boundSidebarNav = (ev) => {
+        if (!state.tabOpen || !ev.target || !ev.target.closest) return;
+        if (ev.type === 'keydown') {
+          if (ev.key !== 'Enter' || ev.isComposing) return;
+          if (!ev.target.closest('[data-settings-search="true"]') || !sidebar.querySelector('[role="option"]')) return;
           setTabOpen(false);
+          return;
         }
+        const entry = ev.target.closest('button, [role="option"]');
+        if (entry && entry.id !== NAV_BTN_ID) setTabOpen(false);
       };
-      sidebar.addEventListener('click', state.boundSidebarClick, true);
+      sidebar.addEventListener('click', state.boundSidebarNav, true);
+      sidebar.addEventListener('keydown', state.boundSidebarNav, true);
     }
 
     // Add a subtle divider only when no existing plugin divider is present in the nav group
@@ -2444,16 +2446,8 @@
     if (observer) observer.disconnect();
     document.removeEventListener('click', onDocClick, true);
     window.removeEventListener('keydown', onKeyDown, true);
-    if (state.activeSidebar && state.boundSidebarClick) {
-      try {
-        state.activeSidebar.removeEventListener('click', state.boundSidebarClick, true);
-      } catch {
-        // Ignore
-      }
-    }
+    unbindSidebar();
     state.activeDlg = null;
-    state.activeSidebar = null;
-    state.boundSidebarClick = null;
     for (const id of [STYLE_ID, DIVIDER_ID, NAV_WRAP_ID, PANE_ID]) {
       const node = document.getElementById(id);
       if (node) node.remove();
