@@ -652,10 +652,82 @@ function loadInjector({ binding = true, bindingThrows = false } = {}) {
       vm.runInContext(source, context, { filename: 'settings_modal_injector.js' });
       return win.__injTest;
     },
+    openSettings: (opts) => mountSettings(doc, opts),
+    // Report DOM mutations to every connected observer, then let the short scan timers run dry.
+    settle() {
+      for (const o of observers.filter((x) => x.connected)) o.trigger();
+      const short = (t) => t.kind === 'timeout' && t.delay <= 250;
+      for (let round = 0; timers.count(short); round += 1) {
+        assert(round < 10, 'the scan timers never come to rest');
+        timers.fireAll(short);
+      }
+    },
     pane: () => doc.getElementById(PANE_ID),
     buttons: (label) => findAll(doc.getElementById(PANE_ID), (n) => n.tagName === 'BUTTON' && n.textContent === label),
   };
   return env;
+}
+
+// The App's native Settings dialog as 2.43 renders it. `renderNav()` / `removeNav()`
+// do what React does when the Settings Search is cleared / used: the headers and
+// groups are thrown away and built again, the scroll container and the "Provide
+// Feedback" entry below the sections stay.
+function mountSettings(doc, { h1 = 'Settings', search = true, feedback = true } = {}) {
+  const node = (tag, className, parent, testid) => {
+    const n = makeElement(tag);
+    n.className = className || '';
+    if (testid) n.setAttribute('data-testid', testid);
+    if (parent) parent.appendChild(n);
+    return n;
+  };
+  const navItem = (name, parent) => {
+    const wrap = node('div', 'relative group/nav-item mx-2', parent);
+    const btn = node('button', 'flex items-center', wrap, `settings-nav-item-${name}`);
+    btn.textContent = name;
+    return wrap;
+  };
+  const dialog = node('div', 'settings-modal-container', doc.body);
+  dialog.setAttribute('role', 'dialog');
+  const split = node('div', 'relative flex w-full h-full outline-none', dialog);
+  const sidebar = node('div', 'h-full w-full flex flex-col bg-sidebar', node('div', 'flex', split), 'settings-sidebar');
+  const rightPane = node('div', '', split);
+  node('div', 'native-content', rightPane);
+  const scroll = node('div', 'flex-1 flex flex-col gap-1 pb-3 overflow-y-auto', sidebar);
+  if (search) node('input', '', node('div', 'px-2', scroll));
+  const spacer = node('div', 'flex-1', scroll);
+  if (feedback) navItem('Provide Feedback', scroll);
+  node('button', 'mx-2', node('div', 'flex flex-col border-t', sidebar), 'settings-nav-item-Account');
+  let rendered = [];
+  const ui = {
+    dialog,
+    sidebar,
+    scroll,
+    rightPane,
+    groups: [],
+    removeNav() {
+      for (const n of rendered) n.remove();
+      rendered = [];
+      ui.groups = [];
+    },
+    renderNav() {
+      ui.removeNav();
+      const put = (className) => {
+        const n = scroll.insertBefore(makeElement('div'), spacer);
+        n.className = className;
+        rendered.push(n);
+        return n;
+      };
+      if (h1) node('h1', '', put('px-4 pb-1')).textContent = h1;
+      for (const [title, screens] of [['General', ['Agent', 'Models']], ['Tools', ['Browser']]]) {
+        node('h2', '', put('px-4 pb-0.5')).textContent = title;
+        const group = put('flex flex-col gap-0.5');
+        for (const name of screens) navItem(name, group);
+        ui.groups.push(group);
+      }
+    },
+  };
+  ui.renderNav();
+  return ui;
 }
 
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
@@ -667,7 +739,7 @@ async function runAll() {
   process.on('unhandledRejection', (err) => {
     stray.push(`unhandled rejection: ${err && err.stack ? err.stack : err}`);
   });
-  const helpers = { clone, flush, deferred, fixture: FIXTURE, loadPreload, loadApp, loadInjector };
+  const helpers = { clone, flush, deferred, fixture: FIXTURE, loadPreload, loadApp, loadInjector, findAll };
   for (const [name, body] of Object.entries(INPUT.scenarios)) {
     stray.length = 0;
     let error = null;
@@ -1980,6 +2052,82 @@ class ModalInjectorBridgeTests(NodeScenarioTestCase):
             assert.ok(String(reply.data.error).includes('binding is gone'), JSON.stringify(reply.data));
             assert.strictEqual(broken.api.state.pendingReqs.size, 0, 'a failed call frees its slot');
             assert.strictEqual(broken.timers.count((t) => t.kind === 'timeout'), 0, 'and its timeout');
+        """,
+    }
+
+
+class ModalInjectorLifecycleTests(NodeScenarioTestCase):
+    """ui/settings_modal_injector.js: observers, timers and listeners are bounded and released."""
+
+    SCENARIOS = {
+        "mutation_burst_causes_one_dom_scan": r"""
+            const inj = h.loadInjector();
+            const root = inj.observers.find((o) => o.connected);
+            const before = inj.doc.lookups.count;
+            for (let i = 0; i < 500; i += 1) root.trigger();
+            assert.strictEqual(inj.doc.lookups.count, before, 'a mutation must not query the document synchronously');
+            assert.strictEqual(inj.timers.count((t) => t.delay === 120), 1, 'a burst shares one timer');
+            inj.timers.fireAll((t) => t.delay === 120);
+            const scan = inj.doc.lookups.count - before;
+            assert.ok(scan > 0 && scan < 5, `one scan per burst, got ${scan} lookups`);
+            root.trigger();
+            assert.strictEqual(inj.timers.count((t) => t.delay === 120), 1, 'the next mutation is noticed again');
+        """,
+        "dialog_is_mounted_from_a_mutation": r"""
+            const inj = h.loadInjector();
+            const ui = inj.openSettings();
+            inj.settle();
+            assert.ok(ui.sidebar.querySelector('#cli-sync-settings-nav-btn'), 'nav entry mounted');
+            assert.strictEqual(inj.pane().parentElement, ui.rightPane);
+        """,
+        "settings_shortcuts_reuse_the_scan_timers": r"""
+            const inj = h.loadInjector();
+            const target = { closest: (sel) => (sel === '[data-testid="settings-button"]' ? {} : null) };
+            for (let i = 0; i < 5; i += 1) {
+              inj.doc.dispatch('click', { target });
+              inj.win.dispatch('keydown', { ctrlKey: true, key: ',' });
+            }
+            assert.ok(inj.timers.count((t) => t.kind === 'timeout' && t.delay <= 250) <= 2, 'one scan and one follow-up scan');
+        """,
+        "cleanup_releases_everything": r"""
+            const inj = h.loadInjector();
+            const list = inj.doc.body.appendChild(inj.doc.createElement('div'));
+            list.setAttribute('data-testid', 'conversation-list-sidebar');
+            const ui = inj.openSettings();
+            inj.settle();
+            await inj.openTab();
+            const st = inj.api.state;
+            inj.api.showToast('x');
+            inj.doc.dispatch('click', { target: { closest: () => ({}) } });
+            for (const o of inj.observers.filter((x) => x.connected)) o.trigger();
+            assert.ok(st.toastTimer && st.pollTimer && st.scanTimer, 'precondition: timers are armed');
+            assert.strictEqual(inj.observers.filter((o) => o.connected).length, 2, 'precondition: both observers');
+
+            inj.win.__cliSyncModalCleanup();
+            await h.flush();
+            assert.strictEqual(inj.timers.count(), 0, 'no timer survives');
+            assert.strictEqual(inj.observers.filter((o) => o.connected).length, 0, 'no observer survives');
+            assert.strictEqual(inj.doc.listenerCount('click') + inj.win.listenerCount('keydown'), 0);
+            assert.strictEqual(ui.sidebar.listenerCount('click'), 0);
+            assert.strictEqual(inj.doc.querySelectorAll('[id^="cli-sync"]').length, 0, 'no injected node survives');
+            assert.strictEqual(ui.dialog.hasAttribute('data-cli-sync-settings-open'), false);
+            assert.strictEqual(ui.rightPane.hasAttribute('data-cli-sync-right-pane'), false);
+            assert.strictEqual(st.activeDlg, null, 'the disposed instance does not retain the dialog');
+            assert.strictEqual(st.activeSidebar, null);
+            assert.strictEqual(st.boundSidebarClick, null);
+        """,
+        "injecting_again_replaces_the_previous_instance": r"""
+            const inj = h.loadInjector();
+            const ui = inj.openSettings();
+            inj.settle();
+            for (let i = 0; i < 3; i += 1) inj.reinject();
+            inj.settle();
+            assert.strictEqual(inj.timers.count((t) => t.kind === 'interval'), 2, 'one pair of sidebar intervals');
+            assert.strictEqual(inj.observers.filter((o) => o.connected).length, 1);
+            assert.strictEqual(inj.doc.listenerCount('click'), 1);
+            assert.strictEqual(inj.win.listenerCount('keydown'), 1);
+            assert.strictEqual(ui.sidebar.listenerCount('click'), 1);
+            assert.strictEqual(ui.sidebar.querySelectorAll('#cli-sync-settings-nav-wrap').length, 1);
         """,
     }
 

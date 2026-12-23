@@ -365,6 +365,8 @@
     activeSidebar: null,
     boundSidebarClick: null,
     scanTimer: null,
+    secondaryScanTimer: null,
+    rootMutationTimer: null,
     pollTimer: null,
     reqSeq: 0,
     pendingReqs: new Map(),
@@ -2115,13 +2117,20 @@
     }, delayMs);
   }
 
+  function scheduleSecondaryScan(delayMs) {
+    if (state.disposed) return;
+    if (state.secondaryScanTimer) clearTimeout(state.secondaryScanTimer);
+    state.secondaryScanTimer = setTimeout(() => {
+      state.secondaryScanTimer = null;
+      if (!state.disposed) tryMountInSettingsModal();
+    }, delayMs);
+  }
+
   const onDocClick = (ev) => {
     if (state.disposed) return;
     if (ev.target && ev.target.closest && ev.target.closest('[data-testid="settings-button"]')) {
       scheduleScan(50);
-      setTimeout(() => {
-        if (!state.disposed) tryMountInSettingsModal();
-      }, 180);
+      scheduleSecondaryScan(180);
     }
   };
 
@@ -2129,9 +2138,7 @@
     if (state.disposed || state.activeDlg || !ev || ev.isComposing || ev.altKey) return;
     if ((ev.metaKey || ev.ctrlKey) && (ev.key === ',' || ev.code === 'Comma')) {
       scheduleScan(80);
-      setTimeout(() => {
-        if (!state.disposed) tryMountInSettingsModal();
-      }, 220);
+      scheduleSecondaryScan(220);
     }
   };
 
@@ -2321,22 +2328,30 @@
     }
   }
 
+  function handleRootDomMutation() {
+    if (state.disposed) return;
+    ensureSidebarObserver();
+    if (state.activeDlg) {
+      const navOk = document.getElementById(NAV_WRAP_ID);
+      const paneOk = document.getElementById(PANE_ID);
+      if (!state.activeDlg.isConnected || !navOk || !navOk.isConnected || !paneOk || !paneOk.isConnected) {
+        scheduleScan(60);
+      }
+      return;
+    }
+    if (document.querySelector('[data-testid="settings-sidebar"]')) {
+      scheduleScan(60);
+    }
+  }
+
   const observer =
     typeof MutationObserver !== 'undefined'
       ? new MutationObserver(() => {
-          if (state.disposed) return;
-          ensureSidebarObserver();
-          if (state.activeDlg) {
-            const navOk = document.getElementById(NAV_WRAP_ID);
-            const paneOk = document.getElementById(PANE_ID);
-            if (!state.activeDlg.isConnected || !navOk || !navOk.isConnected || !paneOk || !paneOk.isConnected) {
-              scheduleScan(60);
-            }
-            return;
-          }
-          if (document.querySelector('[data-testid="settings-sidebar"]')) {
-            scheduleScan(60);
-          }
+          if (state.disposed || state.rootMutationTimer) return;
+          state.rootMutationTimer = setTimeout(() => {
+            state.rootMutationTimer = null;
+            handleRootDomMutation();
+          }, 120);
         })
       : null;
 
@@ -2349,12 +2364,38 @@
   window.__cliSyncModalVersion = BRIDGE_VERSION;
   window.__cliSyncModalCleanup = () => {
     state.disposed = true;
-    if (state.scanTimer) clearTimeout(state.scanTimer);
-    if (state.pollTimer) clearInterval(state.pollTimer);
-    if (state.toastTimer) clearTimeout(state.toastTimer);
-    if (state.tsSyncTimer) clearInterval(state.tsSyncTimer);
-    if (state.tsTickTimer) clearInterval(state.tsTickTimer);
-    if (state.sidebarApplyTimer) clearTimeout(state.sidebarApplyTimer);
+    if (state.scanTimer) {
+      clearTimeout(state.scanTimer);
+      state.scanTimer = null;
+    }
+    if (state.secondaryScanTimer) {
+      clearTimeout(state.secondaryScanTimer);
+      state.secondaryScanTimer = null;
+    }
+    if (state.rootMutationTimer) {
+      clearTimeout(state.rootMutationTimer);
+      state.rootMutationTimer = null;
+    }
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+    if (state.toastTimer) {
+      clearTimeout(state.toastTimer);
+      state.toastTimer = null;
+    }
+    if (state.tsSyncTimer) {
+      clearInterval(state.tsSyncTimer);
+      state.tsSyncTimer = null;
+    }
+    if (state.tsTickTimer) {
+      clearInterval(state.tsTickTimer);
+      state.tsTickTimer = null;
+    }
+    if (state.sidebarApplyTimer) {
+      clearTimeout(state.sidebarApplyTimer);
+      state.sidebarApplyTimer = null;
+    }
     if (state.sidebarObserver) {
       state.sidebarObserver.disconnect();
       state.sidebarObserver = null;
@@ -2382,6 +2423,9 @@
         // Ignore
       }
     }
+    state.activeDlg = null;
+    state.activeSidebar = null;
+    state.boundSidebarClick = null;
     for (const id of [STYLE_ID, DIVIDER_ID, NAV_WRAP_ID, PANE_ID]) {
       const node = document.getElementById(id);
       if (node) node.remove();
