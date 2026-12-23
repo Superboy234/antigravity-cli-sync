@@ -505,14 +505,14 @@ class ConfigSaveLockingTests(_IsolatedStoreCase):
         self.assertEqual(problems, [])
         self.assertEqual([p.name for p in self.app_dir.iterdir() if p.name.endswith(".tmp")], [])
 
-    def test_atomic_write_survives_five_consecutive_sharing_violations(self) -> None:
+    def test_atomic_write_survives_seven_consecutive_sharing_violations(self) -> None:
         target = self.app_dir / "retry.json"
         real_replace = os.replace
         calls = {"n": 0}
 
         def _flaky_replace(src: Any, dst: Any) -> None:
             calls["n"] += 1
-            if calls["n"] <= 5:
+            if calls["n"] <= 7:
                 raise PermissionError(13, "simulated sharing violation")
             real_replace(src, dst)
 
@@ -520,7 +520,7 @@ class ConfigSaveLockingTests(_IsolatedStoreCase):
             settings_ui.time, "sleep", lambda _s: None
         ):
             settings_ui.atomic_write_json(target, {"ok": True})
-        self.assertEqual(calls["n"], 6)
+        self.assertEqual(calls["n"], 8)
         self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": True})
 
         def _always_denied(src: Any, dst: Any) -> None:

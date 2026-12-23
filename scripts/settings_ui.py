@@ -48,6 +48,8 @@ APP_VERSION = "1.2.0"
 LOOPBACK_HOST = "127.0.0.1"
 DEFAULT_STANDALONE_PORT = 8765
 MAX_REQUEST_BODY_BYTES = 256 * 1024  # 256 KiB
+# Attempts for a file that another process holds for a moment; the pauses double each time.
+SHARING_RETRIES = 8  # up to 0.6 s for reads and renames, 1.3 s for writes
 MAX_CONFIG_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB
 MAX_STATUS_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB
 MAX_IMPORT_MAP_BYTES = 32 * 1024 * 1024  # 32 MiB
@@ -164,7 +166,7 @@ def _read_bytes_bounded(path: Path, *, max_bytes: int) -> bytes:
     Retries transient Windows NTFS PermissionError (ERROR_ACCESS_DENIED /
     ERROR_SHARING_VIOLATION) caused by concurrent atomic os.replace() swaps.
     """
-    for attempt in range(6):
+    for attempt in range(SHARING_RETRIES):
         try:
             with open(path, "rb") as fh:
                 st = os.fstat(fh.fileno())
@@ -175,7 +177,7 @@ def _read_bytes_bounded(path: Path, *, max_bytes: int) -> bytes:
                 raise ValueError(f"{path.name} exceeds {max_bytes} bytes safety limit")
             return raw
         except PermissionError:
-            if attempt >= 5:
+            if attempt >= SHARING_RETRIES - 1:
                 raise
             time.sleep(0.005 * (2**attempt))
     raise AssertionError("unreachable")  # pragma: no cover
@@ -202,14 +204,14 @@ def atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         last_err: Optional[OSError] = None
-        for attempt in range(6):
+        for attempt in range(SHARING_RETRIES):
             try:
                 os.replace(str(tmp_path), str(target))
                 last_err = None
                 break
             except PermissionError as exc:
                 last_err = exc
-                if attempt < 5:
+                if attempt < SHARING_RETRIES - 1:
                     time.sleep(0.01 * (2**attempt))
         if last_err is not None:
             raise last_err
@@ -1634,14 +1636,14 @@ class SettingsStore:
         Returns True when it went through and False when the file is already gone. A violation
         that outlasts the retries is re-raised, because the file is then still in place.
         """
-        for attempt in range(6):
+        for attempt in range(SHARING_RETRIES):
             try:
                 op()
                 return True
             except FileNotFoundError:
                 return False
             except PermissionError:
-                if attempt >= 5:
+                if attempt >= SHARING_RETRIES - 1:
                     raise
                 time.sleep(0.005 * (2**attempt))
         raise AssertionError("unreachable")  # pragma: no cover
