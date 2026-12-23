@@ -388,6 +388,7 @@
     importedTotal: 0,
     selectedIds: new Set(),
     busyAction: false,
+    saving: false,
     pendingRequestId: null,
     stateReqSeq: 0,
     stateLoadsInFlight: 0,
@@ -1038,8 +1039,13 @@
   }
 
   // ---------- Save & Reset ----------
-  async function saveConfig() {
-    if (!appState.draft) return false;
+  // Save, reset and batch actions exclude each other: `saving` covers a save/reset in
+  // flight, `busyAction` a batch action. Only an action that already holds
+  // `busyAction` may save (its implicit "save the form first" step).
+  async function saveConfig({ allowDuringAction = false } = {}) {
+    if (!appState.draft || appState.saving || (!allowDuringAction && appState.busyAction)) {
+      return false;
+    }
     if (
       appState.draft.project_routing === 'dedicated' &&
       !String(appState.draft.dedicated_project_id || '').trim()
@@ -1053,6 +1059,7 @@
       return false;
     }
 
+    appState.saving = true;
     const btn = $('btn-save');
     btn.disabled = true;
     try {
@@ -1075,12 +1082,17 @@
       showToast(t('errSaveFailed') + err.message, true);
       return false;
     } finally {
+      appState.saving = false;
       btn.disabled = false;
     }
   }
 
   async function resetConfig() {
+    if (appState.saving || appState.busyAction) return;
     if (!window.confirm(t('resetConfirm'))) return;
+    appState.saving = true;
+    const resetBtn = $('btn-reset');
+    if (resetBtn) resetBtn.disabled = true;
     try {
       const { ok, data } = await apiFetch('/api/config/reset', { method: 'POST', body: '{}' });
       if (!ok || !data || !data.ok) {
@@ -1095,6 +1107,9 @@
       showToast(t('resetOk'));
     } catch (err) {
       showToast(t('errSaveFailed') + err.message, true);
+    } finally {
+      appState.saving = false;
+      if (resetBtn) resetBtn.disabled = false;
     }
   }
 
@@ -1140,77 +1155,9 @@
     showToast(t('presetAppliedToast'));
   }
 
-  async function runTwoStepPrune(removeAll) {
-    if (appState.busyAction) return;
-    if (!removeAll && isDirty()) {
-      const savedOk = await saveConfig();
-      if (!savedOk) return;
-    }
-    appState.busyAction = true;
-    setActionButtonsDisabled(true);
-    let previewStats = null;
-    try {
-      const { ok, data } = await apiFetch('/api/action', {
-        method: 'POST',
-        body: JSON.stringify({
-          action: 'preview_prune',
-          params: removeAll ? { remove_all: true } : {},
-        }),
-      });
-      if (!ok || !data || !data.ok || !data.result || !data.result.stats) {
-        const msg = (data && (data.error || (data.result && data.result.message))) || 'failed';
-        showToast(`${t('actionFailed')}: ${msg}`, true);
-        return;
-      }
-      previewStats = data.result.stats;
-    } catch (err) {
-      showToast(`${t('actionFailed')}: ${err.message}`, true);
-      return;
-    } finally {
-      appState.busyAction = false;
-      setActionButtonsDisabled(false);
-    }
-
-    const wouldPrune = Number(previewStats.would_prune || 0);
-    const wouldKeep = Number(previewStats.would_keep || 0);
-    const prot = Number(previewStats.protected || 0);
-    const total = Number(previewStats.total_alive || 0);
-    if (wouldPrune <= 0) {
-      showToast(`${t('pruneNoneFound')} (${wouldKeep} / ${total}, protected=${prot}).`);
-      return;
-    }
-
-    const reasonPairs = Object.entries(previewStats.reasons || {})
-      .map(([k, v]) => `${k}: ${v}`)
-      .join(', ');
-    const lines = [
-      t('pruneConfirmHeader'),
-      '',
-      t('pruneConfirmStats')
-        .replace('{prune}', String(wouldPrune))
-        .replace('{keep}', String(wouldKeep))
-        .replace('{prot}', String(prot))
-        .replace('{total}', String(total)),
-    ];
-    if (reasonPairs) {
-      lines.push(t('pruneConfirmReasons').replace('{reasons}', reasonPairs));
-    }
-    lines.push('', t('pruneConfirmAsk'));
-    if (!window.confirm(lines.join('\n'))) {
-      return;
-    }
-
-    await runAction(removeAll ? 'remove_imported' : 'prune_filtered', {});
-  }
-
-  async function runAction(action, extraParams = {}) {
-    if (appState.busyAction) return;
-    if (action === 'apply_existing' && isDirty()) {
-      const savedOk = await saveConfig();
-      if (!savedOk) return;
-    }
-    appState.busyAction = true;
-    setActionButtonsDisabled(true);
+  // Runs one action request and the follow-up refresh. The caller holds `busyAction`
+  // and handles errors.
+  async function _executeActionLocked(action, extraParams = {}) {
     showToast(t('actionRunning'));
 
     const params = { ...extraParams };
@@ -1232,34 +1179,106 @@
       }
     }
 
+    const { ok, data } = await apiFetch('/api/action', {
+      method: 'POST',
+      body: JSON.stringify({ action, params }),
+    });
+
+    if (!ok || !data || !data.ok) {
+      const msg = (data && (data.error || (data.result && data.result.message))) || 'failed';
+      showToast(`${t('actionFailed')}: ${msg}`, true);
+      return;
+    }
+
+    if (data.pending) {
+      appState.pendingRequestId = data.request_id || null;
+      showToast(t('actionQueued'));
+    } else {
+      const detail =
+        (data.result && data.result.message) || data.message || action;
+      const viaNote = data.via === 'cli_fallback' ? ' (CLI fallback)' : '';
+      showToast(`${t('actionDone')}${viaNote}: ${detail}`);
+    }
+
+    if (extraParams.ids) {
+      appState.selectedIds.clear();
+      renderSelectionBar();
+    }
+    await loadState({ preserveDraft: true });
+    await loadImported();
+  }
+
+  async function runTwoStepPrune(removeAll) {
+    if (appState.busyAction || appState.saving) return;
+    appState.busyAction = true;
+    setActionButtonsDisabled(true);
     try {
+      if (!removeAll && isDirty()) {
+        const savedOk = await saveConfig({ allowDuringAction: true });
+        if (!savedOk) return;
+      }
       const { ok, data } = await apiFetch('/api/action', {
         method: 'POST',
-        body: JSON.stringify({ action, params }),
+        body: JSON.stringify({
+          action: 'preview_prune',
+          params: removeAll ? { remove_all: true } : {},
+        }),
       });
-
-      if (!ok || !data || !data.ok) {
+      if (!ok || !data || !data.ok || !data.result || !data.result.stats) {
         const msg = (data && (data.error || (data.result && data.result.message))) || 'failed';
         showToast(`${t('actionFailed')}: ${msg}`, true);
         return;
       }
+      const previewStats = data.result.stats;
 
-      if (data.pending) {
-        appState.pendingRequestId = data.request_id || null;
-        showToast(t('actionQueued'));
-      } else {
-        const detail =
-          (data.result && data.result.message) || data.message || action;
-        const viaNote = data.via === 'cli_fallback' ? ' (CLI fallback)' : '';
-        showToast(`${t('actionDone')}${viaNote}: ${detail}`);
+      const wouldPrune = Number(previewStats.would_prune || 0);
+      const wouldKeep = Number(previewStats.would_keep || 0);
+      const prot = Number(previewStats.protected || 0);
+      const total = Number(previewStats.total_alive || 0);
+      if (wouldPrune <= 0) {
+        showToast(`${t('pruneNoneFound')} (${wouldKeep} / ${total}, protected=${prot}).`);
+        return;
       }
 
-      if (extraParams.ids) {
-        appState.selectedIds.clear();
-        renderSelectionBar();
+      const reasonPairs = Object.entries(previewStats.reasons || {})
+        .map(([k, v]) => `${k}: ${v}`)
+        .join(', ');
+      const lines = [
+        t('pruneConfirmHeader'),
+        '',
+        t('pruneConfirmStats')
+          .replace('{prune}', String(wouldPrune))
+          .replace('{keep}', String(wouldKeep))
+          .replace('{prot}', String(prot))
+          .replace('{total}', String(total)),
+      ];
+      if (reasonPairs) {
+        lines.push(t('pruneConfirmReasons').replace('{reasons}', reasonPairs));
       }
-      await loadState({ preserveDraft: true });
-      await loadImported();
+      lines.push('', t('pruneConfirmAsk'));
+      if (!window.confirm(lines.join('\n'))) {
+        return;
+      }
+
+      await _executeActionLocked(removeAll ? 'remove_imported' : 'prune_filtered', {});
+    } catch (err) {
+      showToast(`${t('actionFailed')}: ${err.message}`, true);
+    } finally {
+      appState.busyAction = false;
+      setActionButtonsDisabled(false);
+    }
+  }
+
+  async function runAction(action, extraParams = {}) {
+    if (appState.busyAction || appState.saving) return;
+    appState.busyAction = true;
+    setActionButtonsDisabled(true);
+    try {
+      if (action === 'apply_existing' && isDirty()) {
+        const savedOk = await saveConfig({ allowDuringAction: true });
+        if (!savedOk) return;
+      }
+      await _executeActionLocked(action, extraParams);
     } catch (err) {
       showToast(`${t('actionFailed')}: ${err.message}`, true);
     } finally {
@@ -1486,7 +1505,7 @@
     });
 
     // Save / Discard / Reset
-    $('btn-save').addEventListener('click', saveConfig);
+    $('btn-save').addEventListener('click', () => saveConfig());
     $('btn-discard').addEventListener('click', () => {
       if (!appState.serverConfig) return;
       appState.draft = deepClone(appState.serverConfig);

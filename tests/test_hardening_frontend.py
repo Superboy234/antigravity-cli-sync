@@ -1071,5 +1071,219 @@ class SettingsPagePendingActionTests(NodeScenarioTestCase):
     }
 
 
+class SettingsPageSerializationTests(NodeScenarioTestCase):
+    """ui/app.js: save, reset and batch actions exclude each other."""
+
+    SCENARIOS = {
+        "double_save_sends_one_request": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            st.draft.interval = 7;
+            const first = app.api.saveConfig();
+            const second = app.api.saveConfig();
+            await h.flush();
+            assert.strictEqual(app.fetch.by('PUT', '/api/config').length, 1, 'a second save must not be sent while one is in flight');
+            assert.strictEqual(await second, false);
+            app.pending('PUT', '/api/config')[0].respond({ ok: true, config: app.config({ interval: 7 }) });
+            assert.strictEqual(await first, true);
+            assert.strictEqual(st.saving, false);
+
+            st.draft.interval = 8;
+            const third = app.api.saveConfig();
+            await h.flush();
+            assert.strictEqual(app.fetch.by('PUT', '/api/config').length, 2, 'the next save goes out again');
+            app.pending('PUT', '/api/config')[0].fail(new Error('offline'));
+            assert.strictEqual(await third, false);
+            assert.strictEqual(st.saving, false, 'a failed save releases the lock');
+            assert.strictEqual(app.el('btn-save').disabled, false);
+        """,
+        "save_and_reset_are_refused_while_an_action_runs": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            const running = app.api.runAction('sync_now', { force: true });
+            await h.flush();
+            assert.strictEqual(app.pending('POST', '/api/action').length, 1);
+            assert.strictEqual(st.busyAction, true);
+
+            st.draft.interval = 7;
+            app.api.saveConfig();
+            app.el('btn-save').dispatch('click', { allowDuringAction: true });
+            app.api.resetConfig();
+            await h.flush();
+            assert.strictEqual(app.fetch.by('PUT', '/api/config').length, 0, 'no save while an action runs');
+            assert.strictEqual(app.fetch.by('POST', '/api/config/reset').length, 0, 'no reset while an action runs');
+            assert.strictEqual(app.confirms.length, 0, 'reset must not even ask while an action runs');
+
+            app.pending('POST', '/api/action')[0].respond({ ok: true, result: { message: 'synced' } });
+            await h.flush();
+            app.pending('GET', '/api/state')[0].respond(app.state());
+            await h.flush();
+            app.pending('GET', '/api/imported')[0].respond(h.clone(h.fixture.imported));
+            await running;
+            assert.strictEqual(st.busyAction, false);
+            assert.strictEqual(st.draft.interval, 7, 'the unsaved edit survives the action');
+        """,
+        "actions_are_refused_while_a_save_is_in_flight": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            st.draft.interval = 7;
+            const saving = app.api.saveConfig();
+            await h.flush();
+            app.api.runAction('apply_existing');
+            app.api.runTwoStepPrune(false);
+            await h.flush();
+            assert.strictEqual(app.fetch.by('PUT', '/api/config').length, 1, 'an action must not start a second save');
+            assert.strictEqual(app.fetch.by('POST', '/api/action').length, 0, 'no action while a save is in flight');
+            app.pending('PUT', '/api/config')[0].respond({ ok: true, config: app.config({ interval: 7 }) });
+            assert.strictEqual(await saving, true);
+            await h.flush();
+            assert.strictEqual(app.fetch.by('POST', '/api/action').length, 0, 'the refused action is not replayed later');
+            assert.strictEqual(st.busyAction, false);
+        """,
+        "two_step_prune_holds_the_lock_from_save_to_execute": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            st.draft.interval = 7;
+            const prune = app.api.runTwoStepPrune(false);
+            await h.flush();
+
+            // 1. The dirty form is saved first, already under the action lock.
+            assert.strictEqual(st.busyAction, true, 'the lock is taken before the implicit save');
+            assert.strictEqual(app.pending('PUT', '/api/config').length, 1);
+            app.api.runTwoStepPrune(false);
+            app.api.runAction('sync_now');
+            await h.flush();
+            assert.strictEqual(app.fetch.by('PUT', '/api/config').length, 1, 'a second click must not start a second save');
+            assert.strictEqual(app.fetch.by('POST', '/api/action').length, 0);
+            app.pending('PUT', '/api/config')[0].respond({ ok: true, config: app.config({ interval: 7 }) });
+            await h.flush();
+
+            // 2. Preview.
+            const preview = app.pending('POST', '/api/action')[0];
+            assert.deepStrictEqual(JSON.parse(preview.body), { action: 'preview_prune', params: {} });
+            assert.strictEqual(st.busyAction, true);
+            preview.respond({
+              ok: true,
+              result: { stats: { would_prune: 2, would_keep: 5, protected: 1, total_alive: 7, reasons: { min_steps: 2 } } },
+            });
+            await h.flush();
+
+            // 3. Confirmation, then the real prune, still under the same lock.
+            assert.strictEqual(app.confirms.length, 1);
+            assert.ok(app.confirms[0].includes('min_steps: 2'), app.confirms[0]);
+            assert.strictEqual(st.busyAction, true, 'the lock is not dropped between preview and execution');
+            const exec = app.pending('POST', '/api/action')[0];
+            assert.strictEqual(JSON.parse(exec.body).action, 'prune_filtered');
+            app.api.runAction('sync_now');
+            await h.flush();
+            assert.strictEqual(app.fetch.by('POST', '/api/action').length, 2, 'nothing else may start during the prune');
+            exec.respond({ ok: true, result: { message: 'pruned 2' } });
+            await h.flush();
+            app.pending('GET', '/api/state')[0].respond(app.state({ config: app.config({ interval: 7 }) }));
+            await h.flush();
+            app.pending('GET', '/api/imported')[0].respond(h.clone(h.fixture.imported));
+            await prune;
+            assert.strictEqual(st.busyAction, false, 'the lock is released at the end');
+            assert.ok(app.toast().includes('pruned 2'), app.toast());
+        """,
+        "prune_that_stops_early_releases_the_lock": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            const stats = (n) => ({ would_prune: n, would_keep: 3 - n, protected: 0, total_alive: 3 });
+
+            // Nothing to prune.
+            let run = app.api.runTwoStepPrune(true);
+            await h.flush();
+            const preview = app.pending('POST', '/api/action')[0];
+            assert.deepStrictEqual(JSON.parse(preview.body), { action: 'preview_prune', params: { remove_all: true } });
+            preview.respond({ ok: true, result: { stats: stats(0) } });
+            await run;
+            assert.strictEqual(app.confirms.length, 0);
+            assert.strictEqual(st.busyAction, false);
+
+            // Declined at the confirmation.
+            app.win.confirmAnswer = false;
+            run = app.api.runTwoStepPrune(true);
+            await h.flush();
+            app.pending('POST', '/api/action')[0].respond({ ok: true, result: { stats: stats(3) } });
+            await run;
+            assert.strictEqual(app.confirms.length, 1);
+            assert.strictEqual(app.fetch.by('POST', '/api/action').length, 2, 'declining must not execute anything');
+            assert.strictEqual(st.busyAction, false);
+
+            // Preview refused by the server, then unreachable.
+            run = app.api.runTwoStepPrune(true);
+            await h.flush();
+            app.pending('POST', '/api/action')[0].respond({ ok: false, error: 'nope' }, { ok: false, status: 500 });
+            await run;
+            assert.ok(app.toast().includes('nope'), app.toast());
+            assert.strictEqual(st.busyAction, false);
+            run = app.api.runTwoStepPrune(true);
+            await h.flush();
+            app.pending('POST', '/api/action')[0].fail(new Error('offline'));
+            await run;
+            assert.ok(app.toast().includes('offline'), app.toast());
+            assert.strictEqual(st.busyAction, false);
+        """,
+        "apply_existing_saves_under_the_lock_and_stops_when_the_save_fails": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            st.draft.interval = 7;
+            let run = app.api.runAction('apply_existing');
+            await h.flush();
+            assert.strictEqual(st.busyAction, true, 'the lock is taken before the implicit save');
+            app.pending('PUT', '/api/config')[0].respond({ ok: false, error: 'read-only' }, { ok: false, status: 500 });
+            await run;
+            assert.strictEqual(app.fetch.by('POST', '/api/action').length, 0, 'a failed save must not be followed by the action');
+            assert.strictEqual(st.busyAction, false);
+
+            run = app.api.runAction('apply_existing');
+            await h.flush();
+            app.pending('PUT', '/api/config')[0].respond({ ok: true, config: app.config({ interval: 7 }) });
+            await h.flush();
+            const act = app.pending('POST', '/api/action')[0];
+            assert.strictEqual(JSON.parse(act.body).action, 'apply_existing');
+            act.respond({ ok: true, pending: true, request_id: 'req-9' });
+            await h.flush();
+            app.pending('GET', '/api/state')[0].respond(app.state({ config: app.config({ interval: 7 }) }));
+            await h.flush();
+            app.pending('GET', '/api/imported')[0].respond(h.clone(h.fixture.imported));
+            await run;
+            assert.strictEqual(st.pendingRequestId, 'req-9');
+            assert.strictEqual(st.busyAction, false);
+        """,
+        "reset_is_serialized_with_saves_and_actions": r"""
+            const app = await h.loadApp();
+            const st = app.api.appState;
+            st.draft.interval = 7;
+            const saving = app.api.saveConfig();
+            await h.flush();
+            app.api.resetConfig();
+            await h.flush();
+            assert.strictEqual(app.confirms.length, 0, 'reset must not ask while a save is in flight');
+            assert.strictEqual(app.fetch.by('POST', '/api/config/reset').length, 0);
+            app.pending('PUT', '/api/config')[0].respond({ ok: true, config: app.config({ interval: 7 }) });
+            await saving;
+
+            const resetting = app.api.resetConfig();
+            await h.flush();
+            assert.strictEqual(app.el('btn-reset').disabled, true);
+            app.api.resetConfig();
+            st.draft.interval = 8;
+            app.api.saveConfig();
+            app.api.runAction('sync_now');
+            await h.flush();
+            assert.strictEqual(app.fetch.by('POST', '/api/config/reset').length, 1, 'one reset at a time');
+            assert.strictEqual(app.fetch.by('PUT', '/api/config').length, 1, 'no save during a reset');
+            assert.strictEqual(app.fetch.by('POST', '/api/action').length, 0, 'no action during a reset');
+            app.pending('POST', '/api/config/reset')[0].respond({ ok: true, config: app.config() });
+            await resetting;
+            assert.strictEqual(app.el('btn-reset').disabled, false);
+            assert.strictEqual(st.saving, false);
+            assert.strictEqual(st.draft.interval, 3);
+        """,
+    }
+
+
 if __name__ == "__main__":
     unittest.main()
