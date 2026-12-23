@@ -53,6 +53,7 @@ MAX_IMPORT_MAP_BYTES = 32 * 1024 * 1024  # 32 MiB
 MAX_PBTXT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_PROJECT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_STATIC_ASSET_BYTES = 4 * 1024 * 1024  # 4 MiB
+HTTP_SOCKET_TIMEOUT_SEC = 15.0
 ACTION_QUEUE_DIRNAME = "cli_sync_action_queue"
 
 VALID_PROJECT_ROUTING = ("match", "standalone", "dedicated", "keep")
@@ -1688,6 +1689,7 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
 
     server: SettingsUIServer  # type: ignore[assignment]
     protocol_version = "HTTP/1.1"
+    timeout = HTTP_SOCKET_TIMEOUT_SEC
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         # Keep stdout/stderr quiet during normal polling to minimize log disk writes.
@@ -1832,20 +1834,39 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _read_json_body(self) -> Tuple[Optional[Any], Optional[Tuple[int, str]]]:
-        raw_len = self.headers.get("Content-Length")
+        transfer_enc = (self.headers.get("Transfer-Encoding") or "").strip()
+        if transfer_enc:
+            return None, (HTTPStatus.LENGTH_REQUIRED, "Transfer-Encoding is not supported; provide Content-Length")
+
+        cl_values = self.headers.get_all("Content-Length") or []
+        if len(cl_values) > 1:
+            return None, (HTTPStatus.BAD_REQUEST, "Duplicate Content-Length headers")
+        raw_len = cl_values[0].strip() if cl_values else None
         if raw_len is None:
             return {}, None
-        try:
-            length = int(raw_len)
-        except ValueError:
+        if not raw_len.isascii() or not raw_len.isdigit():
             return None, (HTTPStatus.BAD_REQUEST, "Invalid Content-Length header")
-        if length < 0:
-            return None, (HTTPStatus.BAD_REQUEST, "Invalid Content-Length header")
-        if length > MAX_REQUEST_BODY_BYTES:
+        # Compare digit counts first: int() refuses very long digit strings (ValueError since 3.11).
+        if len(raw_len) > 12 or int(raw_len) > MAX_REQUEST_BODY_BYTES:
             return None, (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body exceeds 256 KiB limit")
+        length = int(raw_len)
         if length == 0:
             return {}, None
-        body = self.rfile.read(length)
+
+        chunks: List[bytes] = []
+        remaining = length
+        while remaining > 0:
+            try:
+                chunk = self.rfile.read(min(65536, remaining))
+            except socket.timeout:
+                return None, (HTTPStatus.REQUEST_TIMEOUT, "Timed out reading request body")
+            except OSError as exc:
+                return None, (HTTPStatus.BAD_REQUEST, f"Failed reading request body: {exc}")
+            if not chunk:
+                return None, (HTTPStatus.BAD_REQUEST, "Incomplete request body")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        body = b"".join(chunks)
         try:
             return json.loads(body.decode("utf-8")), None
         except Exception as exc:
@@ -2037,6 +2058,12 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/config/reset" and self.command == "POST":
+            # The body carries nothing we need, but it must be consumed (and be well-formed): left
+            # unread it would be parsed as the start of the next request on a keep-alive connection.
+            _, body_err = self._read_json_body()
+            if body_err is not None:
+                self._send_json(body_err[0], {"ok": False, "error": body_err[1]})
+                return
             try:
                 cfg = self.server.store.reset_config()
             except TimeoutError as exc:

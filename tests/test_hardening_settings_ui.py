@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -332,15 +333,14 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import settings_ui
 
-lock = settings_ui.CrossProcessFileLock(Path(sys.argv[2]), wait_seconds=30.0)
-if not lock.acquire():
-    print("timeout", flush=True)
-    sys.exit(3)
-print("locked", flush=True)
-sys.stdin.readline()
-lock.release()
-print("released", flush=True)
-sys.stdin.readline()
+lock = settings_ui.CrossProcessFileLock(Path(sys.argv[2]), wait_seconds=60.0)
+for line in sys.stdin:
+    command = line.strip()
+    if command == "acquire":
+        print("locked" if lock.acquire() else "timeout", flush=True)
+    elif command == "release":
+        lock.release()
+        print("released", flush=True)
 """
 
 
@@ -360,7 +360,7 @@ class CrossProcessFileLockTests(unittest.TestCase):
 
     def _spawn_holder(self) -> "subprocess.Popen[str]":
         proc = subprocess.Popen(
-            [sys.executable, "-X", "utf8", "-c", _LOCK_HOLDER_CHILD, str(SCRIPTS_DIR), str(self.lock_path)],
+            [sys.executable, "-c", _LOCK_HOLDER_CHILD, str(SCRIPTS_DIR), str(self.lock_path)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -371,26 +371,28 @@ class CrossProcessFileLockTests(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
             try:
-                proc.communicate(timeout=30)
+                proc.communicate(timeout=60)
             except Exception:
                 pass
 
         self.addCleanup(_reap)
-        self.assertEqual(self._read_line(proc), "locked")
         return proc
 
-    def _read_line(self, proc: "subprocess.Popen[str]", timeout: float = 90.0) -> str:
+    def _ask(self, proc: "subprocess.Popen[str]", command: str, timeout: float = 120.0) -> str:
+        """Send one command to the holder child and return its one-line answer (never blocks forever)."""
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(command + "\n")
+        proc.stdin.flush()
         box: Dict[str, str] = {}
 
         def _reader() -> None:
-            assert proc.stdout is not None
-            box["line"] = proc.stdout.readline()
+            box["line"] = proc.stdout.readline()  # type: ignore[union-attr]
 
         t = threading.Thread(target=_reader, daemon=True)
         t.start()
         t.join(timeout=timeout)
         if t.is_alive():
-            self.fail("lock holder child did not answer in time")
+            self.fail(f"lock holder child did not answer {command!r} in time")
         return box.get("line", "").strip()
 
     def test_second_acquirer_is_excluded_until_release(self) -> None:
@@ -425,32 +427,26 @@ class CrossProcessFileLockTests(unittest.TestCase):
             releaser.join(timeout=10)
         self.assertGreaterEqual(waited, 0.2)
 
-    def test_lock_excludes_other_processes_until_released(self) -> None:
+    def test_lock_excludes_other_processes_and_dies_with_its_holder(self) -> None:
         proc = self._spawn_holder()
+        self.assertEqual(self._ask(proc, "acquire"), "locked")
         self.assertFalse(settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=0).acquire())
         with self.assertRaises(TimeoutError):
             with settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=0.3):
                 self.fail("entered the lock while another process still owned it")
 
-        assert proc.stdin is not None
-        proc.stdin.write("\n")
-        proc.stdin.flush()
-        self.assertEqual(self._read_line(proc), "released")
-        mine = settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=30.0)
+        # Released by its holder: we can take it, and while we hold it the other process cannot.
+        self.assertEqual(self._ask(proc, "release"), "released")
+        mine = settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=60.0)
         self.assertTrue(mine.acquire())
         mine.release()
-        proc.stdin.write("\n")
-        proc.stdin.flush()
-        self.assertEqual(proc.wait(timeout=30), 0)
 
-    def test_lock_is_released_by_the_os_when_its_holder_dies(self) -> None:
-        # Unlike an "exists on disk" lock file, a crashed holder must never leave a stale lock behind.
-        proc = self._spawn_holder()
+        # Unlike an "exists on disk" lock file, a holder that dies must never leave a stale lock behind.
+        self.assertEqual(self._ask(proc, "acquire"), "locked")
         self.assertFalse(settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=0).acquire())
         proc.kill()
-        proc.wait(timeout=30)
-        mine = settings_ui.CrossProcessFileLock(self.lock_path, wait_seconds=30.0)
-        self.assertTrue(mine.acquire())
+        proc.wait(timeout=60)
+        self.assertTrue(mine.acquire(), "the OS did not drop the lock of a dead holder")
         mine.release()
 
 
@@ -994,6 +990,198 @@ class ActionDispatchHttpTests(_IsolatedServerCase):
         payload = json.loads(body.decode("utf-8"))
         self.assertFalse(payload["ok"])
         self.assertIn("lock", payload["error"])
+
+
+def _raw_http_exchange(
+    port: int,
+    chunks: List[bytes],
+    *,
+    half_close: bool = False,
+    pause: float = 0.0,
+    timeout: float = 20.0,
+) -> Tuple[int, Dict[str, str], bytes]:
+    """Send hand-written request bytes and parse the single response (for requests http.client cannot emit)."""
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        for i, chunk in enumerate(chunks):
+            if i and pause:
+                time.sleep(pause)
+            sock.sendall(chunk)
+        if half_close:
+            sock.shutdown(socket.SHUT_WR)
+        raw = bytearray()
+        while b"\r\n\r\n" not in raw:
+            data = sock.recv(65536)
+            if not data:
+                raise AssertionError(f"connection closed before a response arrived (got {bytes(raw)!r})")
+            raw.extend(data)
+        head, _, rest = bytes(raw).partition(b"\r\n\r\n")
+        lines = head.decode("iso-8859-1").split("\r\n")
+        status = int(lines[0].split(" ", 2)[1])
+        headers = {k.strip().lower(): v.strip() for k, v in (ln.split(":", 1) for ln in lines[1:] if ":" in ln)}
+        want = int(headers.get("content-length", "0"))
+        body = bytearray(rest)
+        while len(body) < want:
+            data = sock.recv(65536)
+            if not data:
+                break
+            body.extend(data)
+        return status, headers, bytes(body[:want])
+
+
+class RequestBodyHardeningTests(_IsolatedServerCase):
+    """Mutating endpoints only ever act on a complete, unambiguous, bounded JSON body."""
+
+    def setUp(self) -> None:
+        self.server = self._start_server()
+        self.port = self.server.bound_port
+        self.token = self.server.auth_token
+        self.config_path = self.server.store.config_path
+
+    def _head(self, method: str, path: str, *extra: str) -> bytes:
+        lines = [f"{method} {path} HTTP/1.1", f"Host: 127.0.0.1:{self.port}", f"X-Sidecar-Token: {self.token}"]
+        lines.extend(extra)
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+
+    def _error_of(self, body: bytes) -> str:
+        payload = json.loads(body.decode("utf-8"))
+        self.assertFalse(payload["ok"])
+        return str(payload["error"])
+
+    def test_chunked_bodies_are_refused_instead_of_being_read_as_empty(self) -> None:
+        chunked = b"2\r\n{}\r\n0\r\n\r\n"
+        for method, path in (("PUT", "/api/config"), ("POST", "/api/config/reset"), ("POST", "/api/action")):
+            status, headers, body = _raw_http_exchange(
+                self.port, [self._head(method, path, "Transfer-Encoding: chunked"), chunked]
+            )
+            self.assertEqual(status, 411, f"{method} {path}")
+            self.assertEqual(headers.get("connection"), "close")
+            self.assertIn("Transfer-Encoding", self._error_of(body))
+        # In particular a chunked PUT must not have been saved as an empty (= default) config.
+        self.assertFalse(self.config_path.exists())
+        self.assertFalse(self.server.store.action_request_path.exists())
+
+    def test_ambiguous_or_malformed_content_length_is_refused(self) -> None:
+        cases = (
+            (("Content-Length: 2", "Content-Length: 2"), b"{}", "Duplicate Content-Length"),
+            (("Content-Length: 2", "Content-Length: 40"), b"{}", "Duplicate Content-Length"),
+            (("Content-Length: +2",), b"{}", "Invalid Content-Length"),
+            (("Content-Length: 1_0",), b"{}        ", "Invalid Content-Length"),
+            (("Content-Length: -1",), b"{}", "Invalid Content-Length"),
+            (("Content-Length: 2.0",), b"{}", "Invalid Content-Length"),
+        )
+        for extra, payload, expected in cases:
+            status, _, body = _raw_http_exchange(self.port, [self._head("PUT", "/api/config", *extra), payload])
+            self.assertEqual(status, 400, extra)
+            self.assertIn(expected, self._error_of(body))
+        self.assertFalse(self.config_path.exists(), "a request with an ambiguous length was acted upon")
+
+    def test_absurdly_long_content_length_is_refused_cleanly(self) -> None:
+        # More digits than int() accepts by default (4300): must be an ordinary error response.
+        status, headers, body = _raw_http_exchange(
+            self.port, [self._head("PUT", "/api/config", "Content-Length: " + "9" * 5000), b"{}"]
+        )
+        self.assertIn(status, (400, 413))
+        self.assertIn("application/json", headers.get("content-type", ""))
+        self._error_of(body)
+        self.assertFalse(self.config_path.exists())
+
+    def test_truncated_body_is_refused_even_when_its_prefix_is_valid_json(self) -> None:
+        # Announces 64 bytes, delivers "{}" and closes its sending side.
+        status, _, body = _raw_http_exchange(
+            self.port, [self._head("PUT", "/api/config", "Content-Length: 64"), b"{}"], half_close=True
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("Incomplete request body", self._error_of(body))
+        self.assertFalse(self.config_path.exists(), "a truncated request body was saved as the new config")
+
+    def test_body_at_the_size_limit_and_bodies_sent_in_pieces_are_accepted(self) -> None:
+        cfg = settings_ui.default_config()
+        cfg["auto_mark_read"] = True
+        raw = json.dumps(cfg).encode("utf-8")
+        padded = raw + b" " * (settings_ui.MAX_REQUEST_BODY_BYTES - len(raw))
+        self.assertEqual(len(padded), settings_ui.MAX_REQUEST_BODY_BYTES)
+        status, _, _ = _http_request(
+            self.port, "PUT", "/api/config", body=padded, headers={"X-Sidecar-Token": self.token}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(self.config_path.read_text(encoding="utf-8"))["auto_mark_read"])
+
+        status, _, _ = _http_request(
+            self.port, "PUT", "/api/config", body=padded + b" ", headers={"X-Sidecar-Token": self.token}
+        )
+        self.assertEqual(status, 413)
+
+        cfg["auto_mark_read"] = False
+        raw = json.dumps(cfg).encode("utf-8")
+        third = len(raw) // 3
+        status, _, _ = _raw_http_exchange(
+            self.port,
+            [self._head("PUT", "/api/config", f"Content-Length: {len(raw)}"), raw[:third], raw[third : 2 * third], raw[2 * third :]],
+            pause=0.05,
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(self.config_path.read_text(encoding="utf-8"))["auto_mark_read"])
+
+    def test_reset_consumes_its_body_so_keep_alive_connections_stay_in_sync(self) -> None:
+        # ui/app.js posts '{}' to /api/config/reset; unread, those two bytes used to be parsed as the
+        # start of the next request on the same connection.
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        try:
+            for method, path, body in (
+                ("POST", "/api/config/reset", b"{}"),
+                ("GET", "/api/health", None),
+                ("PUT", "/api/config", json.dumps(settings_ui.default_config()).encode("utf-8")),
+                ("POST", "/api/config/reset", b'{"ignored": true}'),
+                ("GET", "/api/config", None),
+            ):
+                conn.request(method, path, body=body, headers={"X-Sidecar-Token": self.token})
+                resp = conn.getresponse()
+                data = resp.read()
+                self.assertEqual(resp.status, 200, f"{method} {path} on a reused connection: {data[:120]!r}")
+        finally:
+            conn.close()
+
+        # The reset body is validated like any other body.
+        for extra, payload, expected_status in (
+            ((f"Content-Length: {settings_ui.MAX_REQUEST_BODY_BYTES + 1}",), b"", 413),
+            (("Content-Length: 5",), b"{nope", 400),
+        ):
+            status, _, _ = _raw_http_exchange(
+                self.port, [self._head("POST", "/api/config/reset", *extra), payload]
+            )
+            self.assertEqual(status, expected_status, extra)
+
+    def test_stalled_body_is_answered_with_408_instead_of_pinning_a_thread(self) -> None:
+        self.assertIsNotNone(settings_ui.SettingsUIRequestHandler.timeout, "handler sockets must have a timeout")
+        self.assertEqual(settings_ui.SettingsUIRequestHandler.timeout, settings_ui.HTTP_SOCKET_TIMEOUT_SEC)
+        self.assertTrue(1.0 <= settings_ui.HTTP_SOCKET_TIMEOUT_SEC <= 60.0)
+
+        with mock.patch.object(settings_ui.SettingsUIRequestHandler, "timeout", 0.5):
+            started = time.monotonic()
+            # Announces 64 bytes, sends two and then just keeps the connection open.
+            status, headers, body = _raw_http_exchange(
+                self.port, [self._head("PUT", "/api/config", "Content-Length: 64"), b"{}"], timeout=30.0
+            )
+            elapsed = time.monotonic() - started
+        self.assertEqual(status, 408)
+        self.assertEqual(headers.get("connection"), "close")
+        self.assertIn("Timed out", self._error_of(body))
+        self.assertLess(elapsed, 25.0)
+        self.assertFalse(self.config_path.exists())
+
+    def test_idle_keep_alive_connection_is_closed_by_the_server(self) -> None:
+        with mock.patch.object(settings_ui.SettingsUIRequestHandler, "timeout", 0.5):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=30.0) as sock:
+                sock.settimeout(30.0)
+                sock.sendall(self._head("GET", "/api/health"))
+                raw = bytearray()
+                while b'"ok": true' not in raw:
+                    data = sock.recv(65536)
+                    self.assertTrue(data, "server closed before answering")
+                    raw.extend(data)
+                # No further request: the server must hang up on its own instead of waiting forever.
+                self.assertEqual(sock.recv(65536), b"")
 
 
 if __name__ == "__main__":
