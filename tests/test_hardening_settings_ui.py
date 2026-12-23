@@ -9,6 +9,8 @@ directories and loopback servers bound to port 0; all fixtures are synthetic.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -241,6 +243,83 @@ class BoundedStaticAssetTests(_IsolatedServerCase):
                 self.assertEqual(status, 500, f"GET {asset} must fail closed when the asset exceeds the cap")
                 self.assertIn("application/json", headers.get("content-type", ""))
                 self.assertIn("error", json.loads(body.decode("utf-8")))
+
+
+@unittest.skipUnless(os.name == "nt", "Win32 ctypes prototypes only exist on Windows")
+class Win32CtypesSignatureTests(unittest.TestCase):
+    """kernel32 calls must declare argtypes/restype so 64-bit HANDLE values survive the FFI."""
+
+    def test_kernel32_prototypes_are_declared_once_for_all_callers(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = settings_ui._get_win32_kernel32()
+        self.assertIs(k32.OpenProcess.restype, wintypes.HANDLE)
+        self.assertEqual(list(k32.OpenProcess.argtypes), [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD])
+        self.assertIs(k32.CreateFileW.restype, wintypes.HANDLE)
+        self.assertEqual(len(k32.CreateFileW.argtypes), 7)
+        self.assertIs(k32.GetExitCodeProcess.argtypes[0], wintypes.HANDLE)
+        self.assertIs(k32.LockFileEx.argtypes[0], wintypes.HANDLE)
+        self.assertEqual(len(k32.LockFileEx.argtypes), 6)
+        self.assertIs(k32.UnlockFileEx.argtypes[0], wintypes.HANDLE)
+        self.assertEqual(list(k32.CloseHandle.argtypes), [wintypes.HANDLE])
+
+        # A handle value that does not fit in a C int used to raise ctypes.ArgumentError
+        # ("int too long to convert") because untyped calls marshal Python ints as 32-bit.
+        wide_handle = 0x1_0000_1234
+        exit_code = wintypes.DWORD()
+        self.assertEqual(k32.GetExitCodeProcess(wide_handle, ctypes.byref(exit_code)), 0)
+
+    def test_pid_and_lock_probes_still_work_through_typed_prototypes(self) -> None:
+        self.assertTrue(settings_ui.is_pid_alive(os.getpid()))
+        self.assertFalse(settings_ui.is_pid_alive(0))
+        self.assertFalse(settings_ui.is_pid_alive(True))
+        self.assertFalse(settings_ui.is_pid_alive("123"))
+
+        # Keep the Popen handle open so the exited child's PID cannot be recycled before the probe.
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        try:
+            child.wait(timeout=30)
+            self.assertFalse(settings_ui.is_pid_alive(child.pid))
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+
+        with tempfile.TemporaryDirectory(prefix="agy_ui_lockprobe_") as td:
+            lock_path = Path(td) / "probe.lock"
+            self.assertFalse(settings_ui.is_lock_held(lock_path))
+            lock_path.write_bytes(b"")
+            self.assertFalse(settings_ui.is_lock_held(lock_path))
+
+            # A byte-range lock taken through a different handle must be reported as held.
+            import msvcrt
+
+            with open(lock_path, "r+b") as holder:
+                msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, 1)
+                try:
+                    self.assertTrue(settings_ui.is_lock_held(lock_path))
+                finally:
+                    holder.seek(0)
+                    msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, 1)
+            self.assertFalse(settings_ui.is_lock_held(lock_path))
+
+    def test_probes_route_through_the_shared_typed_kernel32_helper(self) -> None:
+        real_helper = settings_ui._get_win32_kernel32
+        calls = []
+
+        def _spy() -> Any:
+            calls.append(1)
+            return real_helper()
+
+        with tempfile.TemporaryDirectory(prefix="agy_ui_lockprobe_") as td:
+            lock_path = Path(td) / "probe.lock"
+            lock_path.write_bytes(b"")
+            with mock.patch.object(settings_ui, "_get_win32_kernel32", _spy):
+                self.assertTrue(settings_ui.is_pid_alive(os.getpid()))
+                self.assertEqual(len(calls), 1, "is_pid_alive must use the typed kernel32 prototypes")
+                self.assertFalse(settings_ui.is_lock_held(lock_path))
+                self.assertEqual(len(calls), 2, "is_lock_held must use the typed kernel32 prototypes")
 
 
 if __name__ == "__main__":

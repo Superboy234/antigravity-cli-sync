@@ -557,6 +557,48 @@ def parse_annotation_pbtxt(path: Path) -> Dict[str, Any]:
     return meta
 
 
+def _get_win32_kernel32():
+    """Return kernel32 handle with explicit 64-bit safe argtypes/restype."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.LockFileEx.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    k32.LockFileEx.restype = wintypes.BOOL
+    k32.UnlockFileEx.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    k32.UnlockFileEx.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
 def is_pid_alive(pid: Any) -> bool:
     """Check whether a local process with the given PID is currently running."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
@@ -567,8 +609,7 @@ def is_pid_alive(pid: Any) -> bool:
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.OpenProcess.restype = wintypes.HANDLE
+        k32 = _get_win32_kernel32()
         handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
             return False
@@ -618,8 +659,7 @@ def is_lock_held(lock_path: Path) -> bool:
                 ("hEvent", wintypes.HANDLE),
             ]
 
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateFileW.restype = wintypes.HANDLE
+        k32 = _get_win32_kernel32()
         handle = k32.CreateFileW(
             str(lock_path),
             GENERIC_READ | GENERIC_WRITE,
