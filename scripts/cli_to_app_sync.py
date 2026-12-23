@@ -2951,6 +2951,108 @@ class SyncCache:
         self._used = set()
 
 
+class _ImportCap:
+    """Keeps at most `limit` imported App copies: the newest ones (`filters.max_imported_total`).
+
+    A newer conversation takes the place of the oldest copy that may be removed. Copies that
+    `_detect_protected_reason` protects (continued in the App, pinned, starred, in use,
+    unreadable, or without a CLI source) are never evicted, but they do occupy a place.
+    """
+
+    def __init__(
+        self,
+        *,
+        limit: int,
+        app_dir: Path,
+        cli_convs: Path,
+        import_map: Dict[str, dict],
+        source_mtimes: Dict[str, int],
+        cache: SyncCache,
+    ) -> None:
+        self.limit = limit
+        self._app_dir = app_dir
+        self._cli_convs = cli_convs
+        self._cache = cache
+        self._map = import_map
+        self._protected: Set[str] = set()
+        self._waiting = 0
+        self._ages: Dict[str, Tuple[int, str]] = {}  # cli_uuid -> sort key, copies on disk only
+        if limit <= 0:
+            return
+        for old_uuid, rec in import_map.items():
+            app_uuid = _record_app_uuid(rec)
+            if not app_uuid or not (app_dir / "conversations" / f"{app_uuid}.db").exists():
+                continue
+            mtime_ns = source_mtimes.get(old_uuid, 0)
+            ts = _record_int(rec, "source_last_modified_sec") or _record_int(rec, "source_mtime_ns") // 10**9
+            if mtime_ns and mtime_ns != _record_int(rec, "source_mtime_ns"):
+                # Continued in the CLI since the last import (perhaps right now)
+                ts = max(ts, mtime_ns // 10**9)
+            self._ages[old_uuid] = (ts, old_uuid)
+
+    @property
+    def is_full(self) -> bool:
+        return self.limit > 0 and len(self._ages) >= self.limit
+
+    def is_older_than_all(self, ts_sec: int) -> bool:
+        """True when a conversation of that age could not replace any copy, protected or not."""
+        return bool(self._ages) and ts_sec < min(self._ages.values())[0]
+
+    def pick_victims(self, old_uuid: str, ts_sec: int) -> Optional[List[str]]:
+        """Return the copies to remove so that `old_uuid` can come in, or None if it has to wait.
+
+        One copy makes room. If an earlier removal failed (or the limit was lowered) a second one
+        goes too, so the count moves back towards the limit.
+        """
+        need = min(2, len(self._ages) - self.limit + 1)
+        victims: List[str] = []
+        for ts, cand in sorted(self._ages.values()):
+            if (ts, cand) >= (ts_sec, old_uuid):
+                break
+            rec = self._map.get(cand)
+            if rec is None or cand in self._protected:  # None: only "imported" by a dry run
+                continue
+            if _detect_protected_reason(
+                self._app_dir,
+                _record_app_uuid(rec),
+                rec,
+                src_db=self._cli_convs / f"{cand}.db",
+                count_steps=self._cache.count_steps,
+            ):
+                self._protected.add(cand)
+                continue
+            victims.append(cand)
+            if len(victims) == need:
+                return victims
+        return None
+
+    def is_blocked(self, ts_sec: int) -> bool:
+        """After `pick_victims` returned None: is a protected copy holding this one's place?
+
+        Without protected copies it would simply not be one of the newest N. Every protected
+        older copy holds exactly one place, so at most that many conversations are waiting.
+        """
+        holding = sum(1 for cand in self._protected if self._ages[cand][0] <= ts_sec)
+        if self._waiting >= holding:
+            return False
+        self._waiting += 1
+        return True
+
+    def is_still_removable(self, old_uuid: str) -> bool:
+        """Check again right before deleting: importing takes time and the user may have typed."""
+        rec = self._map.get(old_uuid)
+        return rec is not None and not _detect_protected_reason(
+            self._app_dir, _record_app_uuid(rec), rec, src_db=self._cli_convs / f"{old_uuid}.db"
+        )
+
+    def add(self, old_uuid: str, ts_sec: int) -> None:
+        if self.limit > 0:
+            self._ages[old_uuid] = (ts_sec, old_uuid)
+
+    def discard(self, old_uuid: str) -> None:
+        self._ages.pop(old_uuid, None)
+
+
 def _dir_signature(directory: Path) -> Tuple[Tuple[str, int, int], ...]:
     """Names, mtimes and sizes of the JSON files in `directory`."""
     try:
@@ -3029,6 +3131,8 @@ def run_sync_pass(
         "skipped_active": 0,
         "skipped_min_steps": 0,
         "skipped_filtered": 0,
+        "skipped_cap": 0,
+        "evicted": 0,
         "skipped_invalid_record": 0,
         "skipped_unreadable": 0,
         "errors": 0,
@@ -3114,14 +3218,41 @@ def run_sync_pass(
         return projects, project_names, previews
 
     max_age_days = int(filters_cfg.get("max_age_days", 0) or 0)
-    max_imported_total = int(filters_cfg.get("max_imported_total", 0) or 0)
     now_sec = int(time.time())
     oldest_allowed_sec = now_sec - max_age_days * 86400 if max_age_days > 0 else 0
-    alive_imported_count = sum(
-        1
-        for rec in import_map.values()
-        if _record_app_uuid(rec) and (app_dir / "conversations" / f"{_record_app_uuid(rec)}.db").exists()
+    cap = _ImportCap(
+        limit=int(filters_cfg.get("max_imported_total", 0) or 0),
+        app_dir=app_dir,
+        cli_convs=cli_convs,
+        import_map=import_map,
+        source_mtimes={path.stem: mtime for path, mtime, _size in db_entries},
+        cache=cache,
     )
+
+    def evict(victim: str) -> bool:
+        """Remove one App copy to make room; the CLI source and its database stay untouched."""
+        app_uuid = _record_app_uuid(import_map.get(victim))
+        title = str((import_map.get(victim) or {}).get("title") or "")
+        if do_apply:
+            if not cap.is_still_removable(victim):
+                return False
+            removed, _hot = _remove_app_clone(
+                app_dir, app_uuid, ls_available=eff_hot_reload and has_inherited_ls_env()
+            )
+            if not removed:
+                stats["errors"] += 1
+                print(f"[WARN] Could not remove App copy {app_uuid[:8]}.. to make room.", flush=True)
+                return False
+            del import_map[victim]
+            save_import_map(map_path, import_map)
+        cap.discard(victim)
+        stats["evicted"] += 1
+        print(
+            f"[{'EVICTED' if do_apply else 'WOULD EVICT'}] {victim[:8]}.. (App copy {app_uuid[:8]}..) | "
+            f"limit={cap.limit} | {title[:60]}",
+            flush=True,
+        )
+        return True
 
     processed = 0
     fresh_read = False
@@ -3158,13 +3289,11 @@ def run_sync_pass(
                     continue
                 is_update = True
 
-        # Cap total alive imported conversations when filters.max_imported_total > 0
-        if not is_update and max_imported_total > 0 and alive_imported_count >= max_imported_total:
-            stats["skipped_filtered"] += 1
-            continue
-
         # A file is never older than the newest step inside it: too old by mtime needs no reading
-        if not is_update and src_mtime_ns // 1_000_000_000 < oldest_allowed_sec:
+        src_mtime_sec = src_mtime_ns // 1_000_000_000
+        if not is_update and (
+            src_mtime_sec < oldest_allowed_sec or (cap.is_full and cap.is_older_than_all(src_mtime_sec))
+        ):
             stats["skipped_filtered"] += 1
             continue
 
@@ -3253,7 +3382,7 @@ def run_sync_pass(
         title_hint = title or preview
         src_ann = cli_dir / "annotations" / f"{old_uuid}.pbtxt"
         src_last_mod_sec = 0
-        if max_age_days > 0:
+        if max_age_days > 0 or cap.is_full:
             src_last_mod_sec = cache.get(
                 "last_modified",
                 db_path,
@@ -3285,6 +3414,18 @@ def run_sync_pass(
             else:
                 stats["skipped_filtered"] += 1
             continue
+
+        victims: List[str] = []
+        if not is_update and cap.is_full:
+            picked = cap.pick_victims(old_uuid, src_last_mod_sec)
+            if picked is None:
+                stats["skipped_cap" if cap.is_blocked(src_last_mod_sec) else "skipped_filtered"] += 1
+                continue
+            victims = picked
+            # Surplus copies go first; if that fails the count must not grow any further
+            if len(victims) > 1 and not evict(victims.pop(0)):
+                stats["skipped_cap"] += 1
+                continue
 
         if was_remapped:
             stats["remapped"] += 1
@@ -3420,8 +3561,7 @@ def run_sync_pass(
 
             verb = "HOT-REPLACED" if hot_replace_ok else ("UPDATED" if is_update else "CLONED")
             stats["updated" if is_update else "created"] += 1
-            if not is_update:
-                alive_imported_count += 1
+            cap.add(old_uuid, src_last_mod_sec)
             flags_note = ""
             if eff_auto_mark_read:
                 flags_note += " | read"
@@ -3437,14 +3577,17 @@ def run_sync_pass(
         else:
             verb = "WOULD UPDATE" if is_update else "WOULD CLONE"
             stats["updated" if is_update else "created"] += 1
-            if not is_update:
-                alive_imported_count += 1
+            cap.add(old_uuid, src_last_mod_sec or src_mtime_sec)
             print(
                 f"[{verb}] {old_uuid[:8]}.. | steps={steps} | mode={mode} | "
                 f"proj={matched_label} | bottom={eff_sort_to_bottom} | "
                 f"auto_read={eff_auto_mark_read} | archive={eff_archive_on_import}",
                 flush=True,
             )
+
+        # Only now that the newer conversation is safely in place may an old copy go
+        for victim in victims:
+            evict(victim)
 
         processed += 1
         if limit and processed >= limit:
@@ -3455,6 +3598,13 @@ def run_sync_pass(
     if wanted_ids is None and not limit:
         cache.end_pass()
 
+    if stats["skipped_cap"] and not quiet_noop:
+        print(
+            f"[LIMIT] {stats['skipped_cap']} newer conversation(s) are waiting: the limit of {cap.limit} is "
+            "reached and their places are held by older App copies that are protected. Raise max_imported_total or remove copies in the App.",
+            flush=True,
+        )
+
     if not quiet_noop or stats["created"] or stats["updated"] or stats["hot_reloaded"] or stats["errors"]:
         mode_label = "APPLY" if do_apply else "DRY-RUN"
         print(
@@ -3463,7 +3613,7 @@ def run_sync_pass(
             f"unchanged={stats['skipped_unchanged']}, active={stats['skipped_active']}, "
             f"min_steps={stats['skipped_min_steps']}, filtered={stats['skipped_filtered']}, "
             f"deleted={stats['skipped_deleted']}, diverged={stats['skipped_diverged']}, "
-            f"errors={stats['errors']}",
+            f"evicted={stats['evicted']}, waiting={stats['skipped_cap']}, errors={stats['errors']}",
             flush=True,
         )
     return stats
@@ -4133,8 +4283,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         config=eff_cfg,
                     )
                     pass_ok = pass_stats is not None
+                    prev_stats = status_state["last_sync_stats"] or {}
                     if pass_stats is not None and (
                         first_pass
+                        or pass_stats["skipped_cap"] != prev_stats.get("skipped_cap", 0)
                         or pass_stats["created"]
                         or pass_stats["updated"]
                         or pass_stats["hot_reloaded"]
