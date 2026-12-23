@@ -1102,10 +1102,7 @@ def load_cli_previews(cli_summary_db: Path) -> Dict[str, Tuple[str, str]]:
     try:
         with tempfile.TemporaryDirectory(prefix="agy_sync_sum_") as tmp:
             snap = Path(tmp) / "summary.db"
-            shutil.copy2(cli_summary_db, snap)
-            wal = Path(str(cli_summary_db) + "-wal")
-            if wal.exists():
-                shutil.copy2(wal, Path(str(snap) + "-wal"))
+            sqlite_safe_backup(cli_summary_db, snap)
             con = sqlite3.connect(str(snap))
             try:
                 con.execute("PRAGMA query_only = ON")
@@ -1430,27 +1427,113 @@ def patch_pbtxt_file(
     _atomic_write_text(pbtxt_path, content)
 
 
-def sqlite_safe_backup(src_db: Path, dst_db: Path) -> None:
-    src = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True, timeout=5.0)
-    try:
-        dst = sqlite3.connect(str(dst_db))
+def _sqlite_ro_uri(db_path: Path) -> str:
+    """Build a percent-encoded read-only SQLite `file:` URI for `db_path`.
+
+    A raw path breaks as soon as it contains `#`, `?` or `%` (fragment / query / escape). The
+    path is made absolute without resolving links, so a mapped drive is not rewritten to UNC.
+    """
+    posix = Path(os.path.abspath(str(db_path))).as_posix()
+    encoded = urllib.parse.quote(posix, safe="/:")
+    if encoded.startswith("//"):
+        encoded = "//" + encoded  # UNC: file:////server/share/... (empty authority)
+    elif not encoded.startswith("/"):
+        encoded = "/" + encoded  # drive letter: file:/C:/...
+    return f"file:{encoded}?mode=ro"
+
+
+def _sqlite_source_signature(db_path: Path) -> Tuple[Optional[Tuple[int, int]], ...]:
+    """(mtime_ns, size) of a database file and of its `-wal` / `-journal` siblings (None if absent)."""
+    sig: List[Optional[Tuple[int, int]]] = []
+    for suffix in ("", "-wal", "-journal"):
         try:
-            src.backup(dst)
-            dst.commit()
-        finally:
-            dst.close()
-    finally:
-        src.close()
+            st = os.stat(str(db_path) + suffix)
+            sig.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
+
+def _remove_sqlite_files(db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            os.unlink(str(db_path) + suffix)
+        except OSError:
+            pass
+
+
+def _copy_sqlite_stable(src_db: Path, dst_db: Path, *, attempts: int = 3) -> None:
+    """Lock-free snapshot: copy `.db` (+ `-wal`) and retry until the source did not change meanwhile.
+
+    The source is never opened through SQLite, so this takes no database locks and can never
+    create `-wal` / `-shm` files next to it. Raises sqlite3.OperationalError (and leaves no
+    partial copy) when the source keeps changing or a rollback journal is in flight.
+    """
+    src_wal = Path(str(src_db) + "-wal")
+    for attempt in range(max(1, attempts)):
+        before = _sqlite_source_signature(src_db)
+        _remove_sqlite_files(dst_db)
+        if before[2] is None:  # no hot rollback journal
+            shutil.copy2(src_db, dst_db)
+            if before[1] is not None and before[1][1] > 0:
+                shutil.copy2(src_wal, Path(str(dst_db) + "-wal"))
+            if _sqlite_source_signature(src_db) == before:
+                return
+        time.sleep(0.02 * (attempt + 1))
+    _remove_sqlite_files(dst_db)
+    raise sqlite3.OperationalError(f"{src_db.name} kept changing while it was being copied")
+
+
+def sqlite_safe_backup(src_db: Path, dst_db: Path) -> None:
+    """Write a consistent snapshot of `src_db` to `dst_db` without modifying the source directory.
+
+    Idle source (no `-wal` content, no journal): a verified plain file copy. Opening an idle
+    WAL-mode database read-only makes SQLite create `-wal` / `-shm` next to it and leave them
+    behind, which the sync would then mistake for an active session.
+    Active source (WAL frames present): the SQLite Online Backup API on a read-only connection,
+    in a single step so concurrent commits cannot restart it. `database is locked` is retried;
+    the verified file copy is the last resort.
+    """
+    sig = _sqlite_source_signature(src_db)
+    idle = sig[2] is None and (sig[1] is None or sig[1][1] == 0)
+    if idle:
+        try:
+            _copy_sqlite_stable(src_db, dst_db)
+            return
+        except sqlite3.OperationalError:
+            pass  # a writer showed up mid-copy: fall through to the transactional path
+
+    last_err: Optional[Exception] = None
+    for attempt in range(3):
+        _remove_sqlite_files(dst_db)
+        try:
+            src = sqlite3.connect(_sqlite_ro_uri(src_db), uri=True, timeout=5.0)
+            try:
+                dst = sqlite3.connect(str(dst_db), timeout=5.0)
+                try:
+                    src.backup(dst)
+                    dst.commit()
+                finally:
+                    dst.close()
+            finally:
+                src.close()
+            return
+        except sqlite3.OperationalError as exc:
+            last_err = exc
+            time.sleep(0.05 * (attempt + 1))
+    try:
+        _copy_sqlite_stable(src_db, dst_db)
+    except Exception:
+        _remove_sqlite_files(dst_db)
+        assert last_err is not None
+        raise last_err
 
 
 def inspect_conv_db(src_db: Path) -> Tuple[int, Optional[str], List[str], Optional[int], Optional[str]]:
     """Return (step_count, project_id, workspace_uris, interaction_mode, trajectory_id)."""
     with tempfile.TemporaryDirectory(prefix="agy_inspect_") as tmp:
         snap = Path(tmp) / "conv.db"
-        shutil.copy2(src_db, snap)
-        wal = Path(str(src_db) + "-wal")
-        if wal.exists():
-            shutil.copy2(wal, Path(str(snap) + "-wal"))
+        sqlite_safe_backup(src_db, snap)
         con = sqlite3.connect(str(snap))
         try:
             con.execute("PRAGMA query_only = ON")
@@ -1467,15 +1550,16 @@ def inspect_conv_db(src_db: Path) -> Tuple[int, Optional[str], List[str], Option
 
 
 def count_steps_readonly(db_path: Path) -> Optional[int]:
+    """Count steps in a (usually App-owned) conversation DB via a lock-free verified copy.
+
+    The App's databases are never opened in place; returns None when no stable copy can be read.
+    """
     if not db_path.exists():
         return None
     try:
         with tempfile.TemporaryDirectory(prefix="agy_cnt_") as tmp:
             snap = Path(tmp) / "conv.db"
-            shutil.copy2(db_path, snap)
-            wal = Path(str(db_path) + "-wal")
-            if wal.exists():
-                shutil.copy2(wal, Path(str(snap) + "-wal"))
+            _copy_sqlite_stable(db_path, snap)
             con = sqlite3.connect(str(snap))
             try:
                 con.execute("PRAGMA query_only = ON")
@@ -1495,10 +1579,7 @@ def read_db_max_timestamp(db_path: Path) -> int:
     try:
         with tempfile.TemporaryDirectory(prefix="agy_ts_") as tmp:
             snap = Path(tmp) / "conv.db"
-            shutil.copy2(db_path, snap)
-            wal = Path(str(db_path) + "-wal")
-            if wal.exists():
-                shutil.copy2(wal, Path(str(snap) + "-wal"))
+            _copy_sqlite_stable(db_path, snap)
             con = sqlite3.connect(str(snap))
             try:
                 con.execute("PRAGMA query_only = ON")
