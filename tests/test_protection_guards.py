@@ -90,7 +90,6 @@ class ProtectionGuardTest(unittest.TestCase):
     def test_failed_temp_cleanup_does_not_discard_the_count(self) -> None:
         _cli_db, app_db = self.imported()
         app_con = sqlite3.connect(str(app_db))  # open in the App: read through a temp snapshot
-        self.addCleanup(app_con.close)
         app_con.execute("PRAGMA journal_mode=WAL")
         app_con.execute("UPDATE steps SET status = 3")
         app_con.commit()
@@ -101,8 +100,11 @@ class ProtectionGuardTest(unittest.TestCase):
             if "agy_cnt_" in td.name:
                 raise PermissionError(13, "used by another process")
 
-        with mock.patch.object(tempfile.TemporaryDirectory, "cleanup", scanner_holds_it):
-            self.assertEqual(sync_mod.count_steps_readonly(app_db), 2)
+        try:
+            with mock.patch.object(tempfile.TemporaryDirectory, "cleanup", scanner_holds_it):
+                self.assertEqual(sync_mod.count_steps_readonly(app_db), 2)
+        finally:
+            app_con.close()  # before tearDown removes the directory
 
     def test_last_remaining_copy_is_never_removed(self) -> None:
         self.cfg["filters"]["include_workspace_patterns"] = ["*/sample-app"]
