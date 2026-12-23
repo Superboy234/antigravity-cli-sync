@@ -171,6 +171,7 @@ function makeClassList() {
 
 function makeElement(tag, id) {
   const attrs = new Map();
+  let text = '';
   const el = makeEventTarget({
     tagName: String(tag || 'div').toUpperCase(),
     id: id || '',
@@ -178,7 +179,6 @@ function makeElement(tag, id) {
     options: [],
     parentElement: null,
     isConnected: true,
-    textContent: '',
     value: '',
     checked: false,
     disabled: false,
@@ -220,7 +220,26 @@ function makeElement(tag, id) {
     focus() {},
     select() {},
   });
+  // Like the DOM: assigning textContent replaces every child.
+  Object.defineProperty(el, 'textContent', {
+    enumerable: true,
+    get: () => text,
+    set: (value) => {
+      text = value === null || value === undefined ? '' : String(value);
+      el.children.length = 0;
+    },
+  });
   return el;
+}
+
+function findAll(root, pred, out = []) {
+  for (const child of (root && root.children) || []) {
+    if (child && typeof child === 'object') {
+      if (pred(child)) out.push(child);
+      findAll(child, pred, out);
+    }
+  }
+  return out;
 }
 
 // autoCreate: getElementById() invents an element per id (settings page, whose
@@ -228,13 +247,16 @@ function makeElement(tag, id) {
 // has no settings dialog open (modal injector).
 function makeDocument({ autoCreate }) {
   const byId = new Map();
+  const lookups = { count: 0 };
   const doc = makeEventTarget({
     documentElement: makeElement('html'),
     body: makeElement('body'),
     activeElement: null,
     visibilityState: 'visible',
     byId,
+    lookups,
     getElementById(id) {
+      lookups.count += 1;
       if (byId.has(id)) return byId.get(id);
       if (!autoCreate) return null;
       const el = makeElement('div', id);
@@ -251,9 +273,11 @@ function makeDocument({ autoCreate }) {
       return { nodeType: 3, textContent: String(text) };
     },
     querySelector() {
+      lookups.count += 1;
       return null;
     },
     querySelectorAll() {
+      lookups.count += 1;
       return [];
     },
   });
@@ -452,6 +476,8 @@ async function loadApp({ boot = true, abortController = true, mutationObserver =
 
 const INJECTOR_INTERNALS = [
   'state',
+  't',
+  'showToast',
   'bridgeCall',
   'loadState',
   'loadImported',
@@ -462,6 +488,8 @@ const INJECTOR_INTERNALS = [
   'refreshDisplayTimestamps',
   'setTabOpen',
 ];
+
+const PANE_ID = 'cli-sync-settings-pane';
 
 // Native Settings modal integration (ui/settings_modal_injector.js) running in a
 // host page that has no settings dialog open. `calls` records every CDP binding
@@ -516,6 +544,31 @@ function loadInjector({ binding = true } = {}) {
       call.replied = true;
       win.__cliSyncBridgeReply({ id: call.id, ok, status, data });
     },
+    intervalIds: (delay) => timers.ids((t) => t.kind === 'interval' && t.delay === delay),
+    fireInterval(delay) {
+      const ids = env.intervalIds(delay);
+      assert.strictEqual(ids.length, 1, `expected exactly one ${delay} ms interval, got ${ids.length}`);
+      return timers.fire(ids[0]);
+    },
+    firePoll: () => env.fireInterval(5000), // status poll of the open tab
+    fireTimestampSync: () => env.fireInterval(15000), // sidebar timestamp map refresh
+    // Open "our" settings tab as a click on the nav entry does, answer the requests it
+    // issues (and the boot timestamp request) from the fixture, and start from idle.
+    // With pane=true the tab's pane element exists, so renderPane() really renders.
+    async openTab({ pane = false } = {}) {
+      if (pane) doc.byId.set(PANE_ID, makeElement('div', PANE_ID));
+      env.api.setTabOpen(true);
+      await flush();
+      for (const call of env.pending('get_display_timestamps')) {
+        env.reply(call, { enabled: true, sort_to_bottom: false, map: {} });
+      }
+      env.reply(env.pending('get_state')[0], clone(FIXTURE.state));
+      env.reply(env.pending('get_imported')[0], clone(FIXTURE.imported));
+      await flush();
+      calls.length = 0;
+    },
+    pane: () => doc.byId.get(PANE_ID) || null,
+    buttons: (label) => findAll(doc.byId.get(PANE_ID), (n) => n.tagName === 'BUTTON' && n.textContent === label),
   };
   return env;
 }
@@ -1375,6 +1428,167 @@ class SettingsPageLifecycleTests(NodeScenarioTestCase):
             await h.flush();
             assert.strictEqual(app.pollIds().length, 1);
             assert.strictEqual(app.api.appState.themeObserver, null);
+        """,
+    }
+
+
+class ModalInjectorStaleResponseTests(NodeScenarioTestCase):
+    """ui/settings_modal_injector.js: a late or out-of-order bridge reply must never win."""
+
+    SCENARIOS = {
+        "status_polls_do_not_stack_on_a_pending_request": r"""
+            const inj = h.loadInjector();
+            await inj.openTab();
+            inj.firePoll();
+            inj.firePoll();
+            await h.flush();
+            assert.strictEqual(inj.by('get_state').length, 1, 'a poll must not stack on a pending request');
+            inj.reply(inj.pending('get_state')[0], inj.state());
+            await h.flush();
+            inj.firePoll();
+            await h.flush();
+            assert.strictEqual(inj.by('get_state').length, 2, 'polling resumes once the request settled');
+            inj.reply(inj.pending('get_state')[0], inj.state());
+            await h.flush();
+
+            // A poll is skipped while an explicit refresh is in flight, and a bridge
+            // timeout does not leave the guard stuck.
+            inj.api.loadState(true);
+            inj.firePoll();
+            await h.flush();
+            assert.strictEqual(inj.pending('get_state').length, 1, 'a poll must not stack on a refresh');
+            inj.timers.fireAll((t) => t.kind === 'timeout' && t.delay === 20000);
+            await h.flush();
+            inj.firePoll();
+            await h.flush();
+            assert.strictEqual(inj.by('get_state').length, 4, 'polling resumes after a bridge timeout');
+        """,
+        "older_state_reply_cannot_overwrite_a_newer_one": r"""
+            const inj = h.loadInjector();
+            await inj.openTab();
+            const st = inj.api.state;
+            inj.api.loadState(false);
+            inj.api.loadState(false);
+            await h.flush();
+            const [older, newer] = inj.pending('get_state');
+            inj.reply(newer, inj.state({ config: inj.config({ interval: 9 }) }));
+            await h.flush();
+            inj.reply(older, inj.state({ config: inj.config({ interval: 1 }) }));
+            await h.flush();
+            assert.strictEqual(st.serverConfig.interval, 9, 'the older reply must not overwrite the newer one');
+            assert.strictEqual(st.draft.interval, 9);
+        """,
+        "state_snapshot_requested_before_a_save_cannot_revert_it": r"""
+            const inj = h.loadInjector();
+            await inj.openTab();
+            const st = inj.api.state;
+            st.draft.interval = 7;
+            inj.firePoll();
+            await h.flush();
+            const poll = inj.pending('get_state')[0];
+
+            const saved = inj.api.saveConfig();
+            await h.flush();
+            const save = inj.pending('save_config')[0];
+            assert.strictEqual(save.payload.interval, 7);
+            inj.reply(save, { ok: true, config: inj.config({ interval: 7 }) });
+            assert.strictEqual(await saved, true);
+
+            inj.reply(poll, inj.state()); // snapshot from before the save (interval 3)
+            await h.flush();
+            assert.strictEqual(st.serverConfig.interval, 7, 'a pre-save snapshot must not roll the saved config back');
+            assert.strictEqual(st.draft.interval, 7, 'a pre-save snapshot must not roll the form back');
+
+            inj.firePoll();
+            await h.flush();
+            assert.strictEqual(inj.pending('get_state').length, 1, 'the status poll must keep running after a discarded reply');
+        """,
+        "state_snapshot_requested_before_a_reset_cannot_revert_it": r"""
+            const inj = h.loadInjector();
+            await inj.openTab();
+            const st = inj.api.state;
+            inj.firePoll();
+            await h.flush();
+            const poll = inj.pending('get_state')[0];
+
+            const done = inj.api.resetConfig();
+            await h.flush();
+            assert.strictEqual(inj.confirms.length, 1);
+            inj.reply(inj.pending('reset_config')[0], { ok: true, config: inj.config({ interval: 11 }) });
+            await done;
+
+            inj.reply(poll, inj.state()); // snapshot from before the reset (interval 3)
+            await h.flush();
+            assert.strictEqual(st.serverConfig.interval, 11, 'a pre-reset snapshot must not roll the config back');
+            inj.firePoll();
+            await h.flush();
+            assert.strictEqual(inj.pending('get_state').length, 1, 'the status poll must keep running');
+        """,
+        "failed_poll_keeps_the_last_good_state_but_a_refresh_reports": r"""
+            const inj = h.loadInjector();
+            await inj.openTab();
+            const st = inj.api.state;
+            inj.firePoll();
+            await h.flush();
+            inj.reply(inj.pending('get_state')[0], { error: 'boom' }, { ok: false, status: 500 });
+            await h.flush();
+            assert.strictEqual(st.configError, '', 'a failed background poll must not raise the error banner');
+            assert.strictEqual(st.serverConfig.interval, 3);
+
+            inj.api.loadState(true);
+            await h.flush();
+            inj.reply(inj.pending('get_state')[0], { error: 'boom' }, { ok: false, status: 500 });
+            await h.flush();
+            assert.strictEqual(st.configError, 'boom', 'an explicit refresh still reports the failure');
+        """,
+        "older_history_reply_is_dropped": r"""
+            const inj = h.loadInjector();
+            await inj.openTab();
+            const st = inj.api.state;
+            const row = (id) => ({ cli_uuid: id, app_uuid: `app-${id}`, title: id, state: 'visible', steps: 1 });
+            st.histQuery = 'a';
+            inj.api.loadImported();
+            st.histQuery = 'ab';
+            inj.api.loadImported();
+            await h.flush();
+            const [first, second] = inj.pending('get_imported');
+            assert.deepStrictEqual([first.payload.query, second.payload.query], ['a', 'ab']);
+            inj.reply(second, { total: 5, filtered: 1, items: [row('new')] });
+            await h.flush();
+            inj.reply(first, { total: 5, filtered: 2, items: [row('old'), row('older')] });
+            await h.flush();
+            assert.deepStrictEqual(st.importedItems.map((i) => i.cli_uuid), ['new'], 'a late reply to an older query must be dropped');
+            assert.strictEqual(st.importedFiltered, 1);
+        """,
+        "timestamp_polls_do_not_stack_and_older_maps_are_dropped": r"""
+            const inj = h.loadInjector();
+            const st = inj.api.state;
+            assert.strictEqual(inj.pending('get_display_timestamps').length, 1, 'boot requests the map once');
+            inj.fireTimestampSync();
+            inj.fireTimestampSync();
+            await h.flush();
+            assert.strictEqual(inj.by('get_display_timestamps').length, 1, 'a poll must not stack on a pending request');
+            inj.reply(inj.pending('get_display_timestamps')[0], { enabled: true, sort_to_bottom: false, map: { boot: 1 } });
+            await h.flush();
+            inj.fireTimestampSync();
+            await h.flush();
+            assert.strictEqual(inj.by('get_display_timestamps').length, 2, 'polling resumes once the request settled');
+            inj.reply(inj.pending('get_display_timestamps')[0], { enabled: true, sort_to_bottom: false, map: { poll: 2 } });
+            await h.flush();
+
+            inj.api.refreshDisplayTimestamps();
+            inj.api.refreshDisplayTimestamps();
+            await h.flush();
+            const [older, newer] = inj.pending('get_display_timestamps');
+            inj.reply(newer, { enabled: true, sort_to_bottom: true, map: { newer: 3 } });
+            await h.flush();
+            inj.reply(older, { enabled: false, sort_to_bottom: false, map: { older: 4 } });
+            await h.flush();
+            assert.deepStrictEqual(h.clone(st.tsMap), { newer: 3 }, 'the older map must not overwrite the newer one');
+            assert.strictEqual(st.tsEnabled, true);
+            inj.fireTimestampSync();
+            await h.flush();
+            assert.strictEqual(inj.pending('get_display_timestamps').length, 1, 'the timestamp poll keeps running');
         """,
     }
 

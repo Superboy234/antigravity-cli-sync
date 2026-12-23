@@ -352,6 +352,11 @@
     histQuery: '',
     histState: 'all',
     busyAction: false,
+    stateReqSeq: 0,
+    stateLoadsInFlight: 0,
+    importedReqSeq: 0,
+    tsReqSeq: 0,
+    inFlightTs: false,
     toastMsg: '',
     toastErr: false,
     toastTimer: null,
@@ -994,40 +999,55 @@
   }
 
   // ---------- Data Loading & Actions ----------
-  async function loadState(preserveDraft = true) {
-    const reply = await bridgeCall('get_state', {});
-    if (state.disposed) return;
-    if (!reply || !reply.ok || !reply.data) {
-      state.configError = (reply && reply.data && reply.data.error) || t('errBridge');
+  // A reply is applied only when it is still the latest request and no save/reset
+  // completed after it was sent (both advance `stateReqSeq`); anything older would roll
+  // the form back. Background polls (`fromPoll`) never stack on a pending request and
+  // never replace the last good state with an error banner.
+  async function loadState(preserveDraft = true, fromPoll = false) {
+    if (state.disposed || (fromPoll && state.stateLoadsInFlight > 0)) return;
+    const reqSeq = ++state.stateReqSeq;
+    state.stateLoadsInFlight += 1;
+    try {
+      const reply = await bridgeCall('get_state', {});
+      if (state.disposed || reqSeq !== state.stateReqSeq) return;
+      if (!reply || !reply.ok || !reply.data) {
+        if (!fromPoll) {
+          state.configError = (reply && reply.data && reply.data.error) || t('errBridge');
+          renderPane();
+        }
+        return;
+      }
+      const data = reply.data;
+      const hadDirty = preserveDraft && isDirty();
+      state.projects = Array.isArray(data.projects) ? data.projects : [];
+      state.status = data.status || null;
+      state.summary = data.summary || null;
+      state.configPath = data.config_path || '';
+      state.configError =
+        data.config_parse_error ||
+        (data.status && data.status.raw && data.status.raw.config_error) ||
+        '';
+      state.serverConfig = deepClone(data.config);
+      if (!hadDirty || !state.draft) {
+        state.draft = deepClone(data.config);
+      }
+      renderNavLabel();
       renderPane();
-      return;
+    } finally {
+      state.stateLoadsInFlight -= 1;
     }
-    const data = reply.data;
-    const hadDirty = preserveDraft && isDirty();
-    state.projects = Array.isArray(data.projects) ? data.projects : [];
-    state.status = data.status || null;
-    state.summary = data.summary || null;
-    state.configPath = data.config_path || '';
-    state.configError =
-      data.config_parse_error ||
-      (data.status && data.status.raw && data.status.raw.config_error) ||
-      '';
-    state.serverConfig = deepClone(data.config);
-    if (!hadDirty || !state.draft) {
-      state.draft = deepClone(data.config);
-    }
-    renderNavLabel();
-    renderPane();
   }
 
   async function loadImported() {
+    if (state.disposed) return;
+    const reqSeq = ++state.importedReqSeq;
     const reply = await bridgeCall('get_imported', {
       query: state.histQuery,
       state: state.histState === 'all' ? '' : state.histState,
       limit: 120,
       offset: 0,
     });
-    if (state.disposed || !reply || !reply.ok || !reply.data) return;
+    if (state.disposed || reqSeq !== state.importedReqSeq || !reply || !reply.ok || !reply.data) return;
     state.importedItems = Array.isArray(reply.data.items) ? reply.data.items : [];
     state.importedFiltered = Number(reply.data.filtered || 0);
     if (reply.data.counts) {
@@ -1052,6 +1072,7 @@
       showToast((reply && reply.data && reply.data.error) || t('actionFailed'), true);
       return false;
     }
+    state.stateReqSeq += 1; // discard state snapshots requested before this save
     state.serverConfig = deepClone(reply.data.config);
     state.draft = deepClone(reply.data.config);
     state.configError = '';
@@ -1067,6 +1088,7 @@
       showToast((reply && reply.data && reply.data.error) || t('actionFailed'), true);
       return;
     }
+    state.stateReqSeq += 1; // discard state snapshots requested before this reset
     state.serverConfig = deepClone(reply.data.config);
     state.draft = deepClone(reply.data.config);
     state.configError = '';
@@ -1907,7 +1929,7 @@
       if (!state.pollTimer) {
         state.pollTimer = setInterval(() => {
           if (!state.disposed && state.tabOpen && document.visibilityState === 'visible') {
-            loadState(true);
+            loadState(true, true);
           }
         }, 5000);
       }
@@ -2211,25 +2233,33 @@
     scheduleSidebarTimestampApply(20);
   }
 
-  async function refreshDisplayTimestamps() {
-    if (state.disposed) return;
-    const reply = await bridgeCall('get_display_timestamps', {}, 8000);
-    if (state.disposed || !reply || !reply.ok || !reply.data) return;
-    const d = reply.data;
-    state.tsEnabled = Boolean(d.enabled);
-    state.tsSortToBottom = Boolean(d.sort_to_bottom);
-    state.tsMap = d.map && typeof d.map === 'object' ? d.map : {};
-    ensureSidebarObserver();
-    applySidebarTimestamps();
+  async function refreshDisplayTimestamps(fromPoll = false) {
+    if (state.disposed || (fromPoll && state.inFlightTs)) return;
+    const reqSeq = ++state.tsReqSeq;
+    state.inFlightTs = true;
+    try {
+      const reply = await bridgeCall('get_display_timestamps', {}, 8000);
+      if (state.disposed || reqSeq !== state.tsReqSeq || !reply || !reply.ok || !reply.data) return;
+      const d = reply.data;
+      state.tsEnabled = Boolean(d.enabled);
+      state.tsSortToBottom = Boolean(d.sort_to_bottom);
+      state.tsMap = d.map && typeof d.map === 'object' ? d.map : {};
+      ensureSidebarObserver();
+      applySidebarTimestamps();
+    } finally {
+      if (reqSeq === state.tsReqSeq) {
+        state.inFlightTs = false;
+      }
+    }
   }
 
   function startSidebarTimestampSync() {
     ensureSidebarObserver();
-    refreshDisplayTimestamps();
+    refreshDisplayTimestamps(false);
     if (!state.tsSyncTimer) {
       state.tsSyncTimer = setInterval(() => {
         if (!state.disposed && document.visibilityState === 'visible') {
-          refreshDisplayTimestamps();
+          refreshDisplayTimestamps(true);
         }
       }, 15000);
     }
