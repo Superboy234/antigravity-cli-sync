@@ -1758,6 +1758,10 @@ def has_inherited_ls_env() -> bool:
     )
 
 
+# The App listens on this computer. A system-wide or HTTP_PROXY proxy must not see its token.
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def call_conversation_rpc(method: str, payload: Dict[str, Any]) -> Tuple[bool, Any, str]:
     """Call documented local product.v1.ConversationService RPC via inherited env only."""
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
@@ -1782,7 +1786,7 @@ def call_conversation_rpc(method: str, payload: Dict[str, Any]) -> Tuple[bool, A
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
+        with _DIRECT_OPENER.open(req, timeout=8.0) as resp:
             if not (200 <= resp.status < 300):
                 return False, None, f"http_{resp.status}"
             raw_resp = resp.read(MAX_RPC_RESPONSE_BYTES + 1)
@@ -3192,14 +3196,19 @@ def run_sync_pass(
     # Retry any pending hot-reloads from previous ticks (e.g. App LS still warming up)
     if do_apply and eff_hot_reload and pending_hot_reload:
         for aid in list(pending_hot_reload.keys()):
+            if not (app_dir / "conversations" / f"{aid}.db").exists():
+                del pending_hot_reload[aid]  # removed meanwhile
+                continue
             val = pending_hot_reload[aid]
             if isinstance(val, dict):
-                ok, _ = hot_reload_conversation(aid, None, val)
+                ok, reason = hot_reload_conversation(aid, None, val)
             else:
-                ok, _ = hot_reload_conversation(aid, val)
+                ok, reason = hot_reload_conversation(aid, val)
             if ok:
                 stats["hot_reloaded"] += 1
                 del pending_hot_reload[aid]
+            elif reason.startswith("err:"):
+                break  # no answer at all: do not wait for the timeout of every other one, too
 
     # Fast scandir pass (stat-only) to find candidates without touching SQLite for unchanged rows
     db_entries: List[Tuple[Path, int, int]] = []
