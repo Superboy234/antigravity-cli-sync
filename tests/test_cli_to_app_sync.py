@@ -1501,6 +1501,34 @@ class TestSyncReadabilityAndSafety(unittest.TestCase):
         finally:
             tempfile.tempdir = old_tempdir
 
+    def test_single_instance_lock_respects_stop_check_immediately(self) -> None:
+        lock_path = self.app_dir / "stop_check.lock"
+        lock1 = sync_mod.SingleInstanceLock(lock_path)
+        self.assertTrue(lock1.acquire())
+        try:
+            stop_requested = False
+
+            def _trigger_stop() -> None:
+                nonlocal stop_requested
+                time.sleep(0.12)
+                stop_requested = True
+
+            t = threading.Thread(target=_trigger_stop, daemon=True)
+            t.start()
+            t0 = time.monotonic()
+            lock2 = sync_mod.SingleInstanceLock(lock_path)
+            acquired = lock2.acquire(
+                wait_seconds=10.0,
+                poll_interval=0.04,
+                stop_check=lambda: stop_requested,
+            )
+            elapsed = time.monotonic() - t0
+            t.join(timeout=2.0)
+            self.assertFalse(acquired)
+            self.assertLess(elapsed, 2.0, f"Lock wait ignored stop_check (elapsed={elapsed:.2f}s)")
+        finally:
+            lock1.release()
+
 
 if __name__ == "__main__":
     unittest.main()

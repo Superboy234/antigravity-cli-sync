@@ -50,7 +50,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from decode_proto_wire import (
     MIN_TIMESTAMP_EPOCH,
@@ -880,7 +880,12 @@ class SingleInstanceLock:
             self._handle = fh
             return True
 
-    def acquire(self, wait_seconds: float = 0.0, poll_interval: float = 0.25) -> bool:
+    def acquire(
+        self,
+        wait_seconds: float = 0.0,
+        poll_interval: float = 0.25,
+        stop_check: Optional[Callable[[], bool]] = None,
+    ) -> bool:
         """Acquire exclusive lock, optionally waiting up to `wait_seconds` for handoff."""
         if self._try_acquire():
             return True
@@ -889,10 +894,14 @@ class SingleInstanceLock:
         deadline = time.monotonic() + float(wait_seconds)
         sleep_step = max(0.02, float(poll_interval))
         while time.monotonic() < deadline:
+            if stop_check is not None and stop_check():
+                return False
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             time.sleep(min(sleep_step, remaining))
+            if stop_check is not None and stop_check():
+                return False
             if self._try_acquire():
                 return True
         return False
@@ -3318,11 +3327,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return exit_code
 
     if args.watch:
-        lock = SingleInstanceLock(app_dir / WATCH_LOCK_FILENAME)
-        if not lock.acquire(wait_seconds=6.0, poll_interval=0.25):
-            print("[EXIT] Another cli_to_app_sync --watch instance is already running.", flush=True)
-            return 0
-
         stop_flag = False
 
         def _handle_stop(_signum: int, _frame: Any) -> None:
@@ -3332,6 +3336,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         signal.signal(signal.SIGINT, _handle_stop)
         if hasattr(signal, "SIGTERM"):
             signal.signal(signal.SIGTERM, _handle_stop)
+
+        lock = SingleInstanceLock(app_dir / WATCH_LOCK_FILENAME)
+        if not lock.acquire(wait_seconds=15.0, poll_interval=0.25, stop_check=lambda: stop_flag):
+            if stop_flag:
+                print("[STOP] cli_to_app_sync watch daemon stopped while waiting for lock.", flush=True)
+            else:
+                print("[EXIT] Another cli_to_app_sync --watch instance is already running.", flush=True)
+            return 0
 
         started_at = _now_utc_iso()
         ls_env = has_inherited_ls_env()
