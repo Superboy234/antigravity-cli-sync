@@ -613,6 +613,17 @@ class ManagedSidecarModeAndFallbackTests(unittest.TestCase):
             self.assertNotIn("--include-protected", argv7)
 
 
+class ByteOrderMarkTests(unittest.TestCase):
+    def test_config_saved_with_a_byte_order_mark_is_read_like_the_daemon_does(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "cli_sync_config.json"
+            path.write_bytes(b'\xef\xbb\xbf{"enabled": false}')
+            cfg, _exists, err = settings_ui.load_config_safe(path)
+            self.assertIsNone(err)
+            self.assertFalse(cfg["enabled"])
+            self.assertFalse(cli_to_app_sync.HotConfigLoader(path).load_if_changed(quiet=True)[0]["enabled"])
+
+
 class V12FeaturesTests(unittest.TestCase):
     def test_version_sync_and_v12_config_validation(self) -> None:
         plugin_json = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))

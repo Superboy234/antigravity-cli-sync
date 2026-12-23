@@ -182,7 +182,8 @@ def _read_bytes_bounded(path: Path, *, max_bytes: int) -> bytes:
 
 
 def _read_text_bounded(path: Path, *, max_bytes: int, errors: str = "strict") -> str:
-    return _read_bytes_bounded(path, max_bytes=max_bytes).decode("utf-8", errors=errors)
+    # -sig: Windows PowerShell 5.1 and Notepad put a byte order mark in front of what they save
+    return _read_bytes_bounded(path, max_bytes=max_bytes).decode("utf-8-sig", errors=errors)
 
 
 def atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
