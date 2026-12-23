@@ -367,6 +367,7 @@
     toastMsg: '',
     toastErr: false,
     toastTimer: null,
+    renderTimer: null,
     activeDlg: null,
     activeSidebar: null,
     boundSidebarNav: null,
@@ -1017,9 +1018,57 @@
     if (state.toastTimer) clearTimeout(state.toastTimer);
     state.toastTimer = setTimeout(() => {
       state.toastMsg = '';
-      renderPane();
+      renderPaneSoon();
     }, isErr ? 5000 : 3200);
-    renderPane();
+    renderPaneSoon();
+  }
+
+  // Only the toast; for the time in which the pane itself must stay as it is.
+  function placeToast() {
+    const wrap = document.querySelector(`#${PANE_ID} .cs-wrap`);
+    if (!wrap) return;
+    const old = wrap.querySelector('.cs-toast');
+    if (old) old.remove();
+    if (state.toastMsg) {
+      const toast = el('div', state.toastErr ? 'cs-toast err' : 'cs-toast', state.toastMsg);
+      wrap.insertBefore(toast, wrap.children[1] || null);
+    }
+  }
+
+  // For every render the user did not ask for: it waits until no field is being edited.
+  // Two free checks in a row, so that a click that ends the editing still finds its button.
+  function renderPaneSoon() {
+    if (state.disposed) return;
+    if (!isEditingInPane()) {
+      renderPane();
+      return;
+    }
+    placeToast();
+    if (state.renderTimer) return;
+    let free = 0;
+    const check = () => {
+      free = isEditingInPane() ? 0 : free + 1;
+      if (free >= 2) {
+        state.renderTimer = null;
+        renderPane();
+      } else {
+        state.renderTimer = setTimeout(check, 250);
+      }
+    };
+    state.renderTimer = setTimeout(check, 250);
+  }
+
+  // The fields on screen write into the draft they were rendered for. While one is being
+  // edited that object has to stay, or the typed value would go nowhere.
+  function adoptDraft(config) {
+    const next = deepClone(config);
+    const cur = state.draft;
+    if (cur && next && isEditingInPane()) {
+      if (cur.filters && next.filters) next.filters = Object.assign(cur.filters, next.filters);
+      Object.assign(cur, next);
+    } else {
+      state.draft = next;
+    }
   }
 
   // ---------- Data Loading & Actions ----------
@@ -1050,7 +1099,7 @@
       if (!reply || !reply.ok || !reply.data) {
         if (!fromPoll) {
           state.configError = (reply && reply.data && reply.data.error) || t('errBridge');
-          renderPane();
+          renderPaneSoon();
         }
         return;
       }
@@ -1066,16 +1115,16 @@
         '';
       state.serverConfig = deepClone(data.config);
       if (!hadDirty || !state.draft) {
-        state.draft = deepClone(data.config);
+        adoptDraft(data.config);
       }
       renderNavLabel();
-      renderPane();
+      renderPaneSoon();
     } finally {
       state.stateLoadsInFlight -= 1;
     }
   }
 
-  async function loadImported() {
+  async function loadImported(fromSearch = false) {
     if (state.disposed) return;
     const reqSeq = ++state.importedReqSeq;
     const reply = await bridgeCall('get_imported', {
@@ -1090,7 +1139,8 @@
     if (reply.data.counts) {
       state.summary = Object.assign({}, state.summary || {}, reply.data.counts);
     }
-    renderPane();
+    if (fromSearch) renderPane();
+    else renderPaneSoon();
   }
 
   // Save, reset and batch actions exclude each other: `saving` covers a save/reset in
@@ -1117,7 +1167,7 @@
       }
       state.stateReqSeq += 1; // discard state snapshots requested before this save
       state.serverConfig = deepClone(reply.data.config);
-      state.draft = deepClone(reply.data.config);
+      adoptDraft(reply.data.config);
       state.configError = '';
       showToast(t('savedOk'), false);
       refreshDisplayTimestamps();
@@ -1125,7 +1175,7 @@
     } finally {
       state.saving = false;
       // The toast above rendered the Save button while `saving` was still set.
-      if (!state.disposed) renderPane();
+      if (!state.disposed) renderPaneSoon();
     }
   }
 
@@ -1142,13 +1192,13 @@
       }
       state.stateReqSeq += 1; // discard state snapshots requested before this reset
       state.serverConfig = deepClone(reply.data.config);
-      state.draft = deepClone(reply.data.config);
+      adoptDraft(reply.data.config);
       state.configError = '';
       showToast(t('resetOk'), false);
       refreshDisplayTimestamps();
     } finally {
       state.saving = false;
-      if (!state.disposed) renderPane();
+      if (!state.disposed) renderPaneSoon();
     }
   }
 
@@ -1292,7 +1342,7 @@
           await loadImported();
           refreshDisplayTimestamps();
         } else {
-          renderPane();
+          renderPaneSoon();
         }
       }
     }
@@ -1396,6 +1446,10 @@
   }
 
   function renderPane() {
+    if (state.renderTimer) {
+      clearTimeout(state.renderTimer);
+      state.renderTimer = null;
+    }
     const pane = document.getElementById(PANE_ID);
     if (!pane || !state.tabOpen) return;
     const prevScroll = pane.scrollTop;
@@ -1920,7 +1974,7 @@
       search.value = state.histQuery;
       search.addEventListener('change', () => {
         state.histQuery = search.value.trim();
-        loadImported();
+        loadImported(true);
       });
 
       const stSel = el('select', 'cs-select');
@@ -1938,7 +1992,7 @@
       stSel.value = state.histState;
       stSel.addEventListener('change', () => {
         state.histState = stSel.value;
-        loadImported();
+        loadImported(true);
       });
 
       bar.appendChild(search);
@@ -2456,6 +2510,10 @@
     if (state.toastTimer) {
       clearTimeout(state.toastTimer);
       state.toastTimer = null;
+    }
+    if (state.renderTimer) {
+      clearTimeout(state.renderTimer);
+      state.renderTimer = null;
     }
     if (state.tsSyncTimer) {
       clearInterval(state.tsSyncTimer);

@@ -672,11 +672,16 @@
       if (el) el.checked = Boolean(cfg[key]);
     }
 
-    $('cfg-sort_to_bottom_years').value = String(cfg.sort_to_bottom_years);
+    // Typed text reaches the draft with the `change` event; until then the field is left alone.
+    const setText = (id, value) => {
+      const el = $(id);
+      if (document.activeElement !== el) el.value = String(value);
+    };
+    setText('cfg-sort_to_bottom_years', cfg.sort_to_bottom_years);
     $('cfg-sort_to_bottom_years_range').value = String(cfg.sort_to_bottom_years);
-    $('cfg-interval').value = String(cfg.interval);
+    setText('cfg-interval', cfg.interval);
     $('cfg-project_routing').value = cfg.project_routing;
-    $('cfg-dedicated_project_id').value = cfg.dedicated_project_id || '';
+    setText('cfg-dedicated_project_id', cfg.dedicated_project_id || '');
 
     const sel = $('cfg-dedicated_project_select');
     if (Array.from(sel.options).some((o) => o.value === cfg.dedicated_project_id)) {
@@ -695,9 +700,9 @@
 
     const f = cfg.filters;
     $('flt-exclude_non_interactive').checked = Boolean(f.exclude_non_interactive);
-    $('flt-min_steps').value = String(f.min_steps);
-    $('flt-max_age_days').value = String(f.max_age_days ?? 0);
-    $('flt-max_imported_total').value = String(f.max_imported_total ?? 0);
+    setText('flt-min_steps', f.min_steps);
+    setText('flt-max_age_days', f.max_age_days ?? 0);
+    setText('flt-max_imported_total', f.max_imported_total ?? 0);
 
     const modes = Array.isArray(f.interaction_modes) ? f.interaction_modes : [];
     if (modes.length === 1 && modes[0] === 1) {

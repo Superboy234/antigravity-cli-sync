@@ -1823,6 +1823,66 @@ class ModalInjectorEditingTests(NodeScenarioTestCase):
             assert.strictEqual(await answer(inj), 1);
             assert.strictEqual(input.isConnected, true);
         """,
+        "toast_and_replies_wait_until_the_field_is_left": r"""
+            const { inj, input } = await open();
+            const toasts = () => inj.pane().querySelectorAll('.cs-toast').map((n) => n.textContent);
+            inj.doc.activeElement = input;
+            inj.api.showToast('first');
+            inj.api.showToast('second');
+            assert.deepStrictEqual(toasts(), ['second'], 'the message is shown at once');
+            inj.timers.fire(inj.timers.ids((t) => t.delay === 3200)[0]);
+            assert.deepStrictEqual(toasts(), [], 'and goes away on time');
+            inj.api.loadState(true);
+            await h.flush();
+            assert.strictEqual(await answer(inj), 1);
+            assert.strictEqual(input.isConnected, true, 'the field is still there');
+            assert.strictEqual(input.value, 'half typed');
+
+            const check = () => inj.timers.fire(inj.timers.ids((t) => t.delay === 250)[0]);
+            check();
+            inj.doc.activeElement = inj.doc.body;
+            check();
+            assert.strictEqual(input.isConnected, true, 'a click in progress still finds its button');
+            check();
+            assert.strictEqual(input.isConnected, false, 'then the pane catches up');
+            assert.strictEqual(inj.timers.count((t) => t.delay === 250), 0);
+        """,
+        "value_typed_during_a_reload_reaches_the_draft": r"""
+            const inj = h.loadInjector();
+            await inj.openTab({ pane: true });
+            inj.api.state.tab = 'filters';
+            inj.api.renderPane();
+            const field = h.findAll(inj.pane(), (n) => n.type === 'number' && n.max === '10000').pop();
+            inj.doc.activeElement = field;
+            field.value = '1';
+            inj.api.loadState(true);
+            await h.flush();
+            await answer(inj);
+            field.value = '100';
+            field.dispatch('change');
+            assert.strictEqual(inj.api.state.draft.filters.max_imported_total, 100);
+        """,
+        "settings_page_keeps_a_half_typed_number": r"""
+            const app = await h.loadApp();
+            const ids = ['flt-max_imported_total', 'flt-min_steps', 'flt-max_age_days', 'cfg-interval',
+              'cfg-sort_to_bottom_years', 'cfg-dedicated_project_id'];
+            for (const id of ids) {
+              const field = app.el(id);
+              field.value = '77';
+              app.doc.activeElement = field;
+              app.firePoll();
+              await h.flush();
+              app.pending('GET', '/api/state')[0].respond(app.state());
+              await h.flush();
+              assert.strictEqual(field.value, '77', id);
+              app.doc.activeElement = app.doc.body;
+              app.firePoll();
+              await h.flush();
+              app.pending('GET', '/api/state')[0].respond(app.state());
+              await h.flush();
+              assert.notStrictEqual(field.value, '77', `${id} is refreshed after it was left`);
+            }
+        """,
     }
 
 
