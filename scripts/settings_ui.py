@@ -53,6 +53,7 @@ MAX_IMPORT_MAP_BYTES = 32 * 1024 * 1024  # 32 MiB
 MAX_PBTXT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_PROJECT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_STATIC_ASSET_BYTES = 4 * 1024 * 1024  # 4 MiB
+ACTION_QUEUE_DIRNAME = "cli_sync_action_queue"
 
 VALID_PROJECT_ROUTING = ("match", "standalone", "dedicated", "keep")
 VALID_INTERACTION_MODES = (1, 2)
@@ -866,9 +867,11 @@ class SettingsStore:
         self.config_path = app_data_dir / "cli_sync_config.json"
         self.status_path = app_data_dir / "cli_sync_status.json"
         self.action_request_path = app_data_dir / "cli_sync_action_request.json"
+        self.action_queue_dir = app_data_dir / ACTION_QUEUE_DIRNAME
+        self.config_lock_path = app_data_dir / ".cli_sync_config.json.lock"
+        self.action_lock_path = app_data_dir / ".cli_sync_action_request.lock"
         self.import_map_path = app_data_dir / "cli_import_map.json"
         self.watch_lock_path = app_data_dir / "cli_sync_watch.lock"
-        self.config_lock_path = app_data_dir / ".cli_sync_config.json.lock"
         self.sync_script = sync_script or (Path(__file__).resolve().parent / "cli_to_app_sync.py")
         self.allow_cli_fallback = allow_cli_fallback
         self.sidecar_wait_seconds = max(0.2, float(sidecar_wait_seconds))
@@ -1412,6 +1415,25 @@ class SettingsStore:
             "completed_at": _utc_now_iso(),
         }
 
+    def _enqueue_action_request(self, req_payload: Dict[str, Any]) -> Path:
+        """Publish one action request for the sync sidecar and return the file that carries it.
+
+        The legacy single-slot file is used whenever it is free, so sidecars that predate the queue
+        directory keep working. Only when another unconsumed request already occupies the slot is a
+        uniquely named per-request file enqueued instead, so concurrent UI instances never overwrite
+        or drop pending actions. Raises TimeoutError when the cross-process action lock stays busy.
+        """
+        with CrossProcessFileLock(self.action_lock_path):
+            if not self.action_request_path.exists():
+                target_req_path = self.action_request_path
+            else:
+                self.action_queue_dir.mkdir(parents=True, exist_ok=True)
+                # Request ids are our own UUIDs; the filter only keeps the file name safe by construction.
+                request_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(req_payload.get("request_id") or uuid.uuid4()))[:64]
+                target_req_path = self.action_queue_dir / f"{time.time_ns():020d}_{request_id}.json"
+            atomic_write_json(target_req_path, req_payload)
+            return target_req_path
+
     def dispatch_action(self, raw: Any) -> Tuple[int, Dict[str, Any]]:
         if not isinstance(raw, dict):
             return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Request body must be a JSON object"}
@@ -1439,9 +1461,18 @@ class SettingsStore:
         }
 
         with self._action_lock:
-            atomic_write_json(self.action_request_path, req_payload)
+            try:
+                target_req_path = self._enqueue_action_request(req_payload)
+            except TimeoutError:
+                return HTTPStatus.SERVICE_UNAVAILABLE, {
+                    "ok": False,
+                    "via": "sidecar",
+                    "request_id": request_id,
+                    "action": action,
+                    "error": "Action queue lock timed out; please retry.",
+                }
 
-            # Phase 1: wait for running sidecar to pick up (consume/delete) or finish the request.
+            # Phase 1: wait for running sidecar to pick up (consume/claim) or finish the request.
             pickup_deadline = time.monotonic() + self.sidecar_wait_seconds
             picked_up = False
             while time.monotonic() < pickup_deadline:
@@ -1454,7 +1485,7 @@ class SettingsStore:
                         "action": action,
                         "result": result,
                     }
-                if not self.action_request_path.exists():
+                if not target_req_path.exists():
                     picked_up = True
                     break
                 time.sleep(0.08)
@@ -1482,8 +1513,41 @@ class SettingsStore:
                     "message": "Action accepted by running sync sidecar and is still processing.",
                 }
 
-            # Not picked up in time: remove stale request if it is still ours.
-            self._remove_if_same_request(request_id)
+            # Not picked up in time: atomically retract only if still our own unconsumed request.
+            try:
+                retracted = self._retract_if_same_request(target_req_path, request_id)
+            except TimeoutError:
+                # The request is still published and may be executed later: running the CLI fallback
+                # now could execute it twice, and claiming "picked up" would be a guess.
+                return HTTPStatus.SERVICE_UNAVAILABLE, {
+                    "ok": False,
+                    "via": "sidecar",
+                    "request_id": request_id,
+                    "action": action,
+                    "error": (
+                        "The action request could not be withdrawn; "
+                        "it may still run once the sync sidecar picks it up."
+                    ),
+                }
+            if not retracted:
+                # Sidecar claimed it right at the deadline boundary: check result once more before fallback.
+                result = self._find_completed_action(request_id)
+                if result is not None:
+                    return HTTPStatus.OK, {
+                        "ok": result.get("status") != "error",
+                        "via": "sidecar",
+                        "request_id": request_id,
+                        "action": action,
+                        "result": result,
+                    }
+                return HTTPStatus.ACCEPTED, {
+                    "ok": True,
+                    "via": "sidecar",
+                    "pending": True,
+                    "request_id": request_id,
+                    "action": action,
+                    "message": "Action was claimed by running sync sidecar at the timeout boundary.",
+                }
 
             if self.allow_cli_fallback:
                 fb = self._run_cli_fallback(action, params)
@@ -1512,17 +1576,78 @@ class SettingsStore:
         last_action = data.get("last_action")
         if isinstance(last_action, dict) and last_action.get("request_id") == request_id:
             return last_action
+        recent = data.get("recent_actions")
+        if isinstance(recent, list):
+            for entry in reversed(recent):
+                if isinstance(entry, dict) and entry.get("request_id") == request_id:
+                    return entry
         return None
 
-    def _remove_if_same_request(self, request_id: str) -> None:
-        try:
-            if not self.action_request_path.exists():
-                return
-            data = json.loads(self.action_request_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("request_id") == request_id:
-                self.action_request_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+    @staticmethod
+    def _retry_sharing_violation(op: Callable[[], Any]) -> bool:
+        """Run one rename/unlink, riding out transient Windows sharing violations.
+
+        Returns True when it went through and False when the file is already gone. A violation
+        that outlasts the retries is re-raised, because the file is then still in place.
+        """
+        for attempt in range(6):
+            try:
+                op()
+                return True
+            except FileNotFoundError:
+                return False
+            except PermissionError:
+                if attempt >= 5:
+                    raise
+                time.sleep(0.005 * (2**attempt))
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _retract_if_same_request(self, req_path: Path, request_id: str) -> bool:
+        """Atomically retract an unconsumed request via rename+verify (eliminates TOCTOU).
+
+        Returns True when our request was withdrawn before any sidecar could consume it and False
+        when it was no longer there to withdraw (a sidecar claimed it first). Raises TimeoutError
+        when the action lock stays busy or the file cannot be moved, i.e. whenever the request may
+        still be on disk.
+        """
+        with CrossProcessFileLock(self.action_lock_path):
+            claim = req_path.with_name(f".{req_path.name}.retract.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                if req_path.parent == self.action_queue_dir:
+                    # Queue file names are unique per request: nothing else can own this one.
+                    return self._retry_sharing_violation(req_path.unlink)
+                if not self._retry_sharing_violation(lambda: os.replace(str(req_path), str(claim))):
+                    return False
+            except OSError as exc:
+                raise TimeoutError(f"Could not withdraw action request: {exc}") from exc
+
+            try:
+                data = json.loads(_read_text_bounded(claim, max_bytes=MAX_REQUEST_BODY_BYTES))
+            except Exception:
+                data = None
+            if data is None or (isinstance(data, dict) and data.get("request_id") == request_id):
+                # Ours (or unreadable, which no sidecar could have executed either): drop it.
+                try:
+                    claim.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return True
+
+            # The slot holds somebody else's pending request (ours was consumed and the slot reused):
+            # put it back without losing it.
+            try:
+                if not req_path.exists():
+                    os.replace(str(claim), str(req_path))
+                else:
+                    self.action_queue_dir.mkdir(parents=True, exist_ok=True)
+                    fallback_q = self.action_queue_dir / f"{time.time_ns():020d}_{uuid.uuid4().hex[:8]}.json"
+                    os.replace(str(claim), str(fallback_q))
+            except OSError:
+                try:
+                    claim.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return False
 
 
 class SettingsUIServer(ThreadingHTTPServer):
@@ -1928,7 +2053,11 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
             if body_err is not None:
                 self._send_json(body_err[0], {"ok": False, "error": body_err[1]})
                 return
-            status_code, resp = self.server.store.dispatch_action(body)
+            try:
+                status_code, resp = self.server.store.dispatch_action(body)
+            except TimeoutError as exc:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
+                return
             self._send_json(status_code, resp)
             return
 

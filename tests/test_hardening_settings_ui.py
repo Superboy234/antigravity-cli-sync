@@ -12,12 +12,14 @@ import functools
 import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
@@ -562,6 +564,436 @@ class ConfigLockHttpTests(_IsolatedServerCase):
         self.assertEqual(status, 200)
         status, _, _ = _http_request(port, "POST", "/api/config/reset", body=b"{}", headers=auth)
         self.assertEqual(status, 200)
+
+
+_QUEUE_FILE_RE = re.compile(r"^\d{20}_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$")
+
+
+def _claim_request_file(path: Path) -> Optional[Dict[str, Any]]:
+    """Test-side consumer step: claim a request file by rename, then read and delete it."""
+    claim = path.with_name(f".{path.name}.claim.test.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        os.replace(str(path), str(claim))
+    except OSError:
+        return None
+    try:
+        return json.loads(claim.read_text(encoding="utf-8"))
+    finally:
+        claim.unlink()
+
+
+def _consume_one_request(app_dir: Path) -> Optional[Dict[str, Any]]:
+    """Queue-aware consumer used by the tests: legacy single file first, then the queue in name order."""
+    legacy = app_dir / "cli_sync_action_request.json"
+    if legacy.exists():
+        got = _claim_request_file(legacy)
+        if got is not None:
+            return got
+    queue_dir = app_dir / "cli_sync_action_queue"
+    if queue_dir.is_dir():
+        for name in sorted(n for n in os.listdir(queue_dir) if n.endswith(".json") and not n.startswith(".")):
+            got = _claim_request_file(queue_dir / name)
+            if got is not None:
+                return got
+    return None
+
+
+def _litter(app_dir: Path) -> List[str]:
+    """Temp/claim files that must never survive an action round-trip."""
+    return sorted(str(p.relative_to(app_dir)) for p in app_dir.rglob("*.tmp"))
+
+
+class ActionQueueProtocolTests(_IsolatedStoreCase):
+    """UI -> sidecar action requests: legacy single slot first, per-request queue files under contention."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.legacy_path = self.app_dir / "cli_sync_action_request.json"
+        self.queue_dir = self.app_dir / "cli_sync_action_queue"
+        self.status_path = self.app_dir / "cli_sync_status.json"
+        # Round-trip tests use a long pickup window: it ends as soon as the fake sidecar reacts, and it
+        # keeps them stable on a loaded machine.
+        self.patient_store = settings_ui.SettingsStore(
+            self.gemini_dir,
+            self.app_dir,
+            allow_cli_fallback=False,
+            sidecar_wait_seconds=30.0,
+            sidecar_exec_wait_seconds=30.0,
+        )
+
+    def _queue_names(self) -> List[str]:
+        if not self.queue_dir.is_dir():
+            return []
+        return sorted(n for n in os.listdir(self.queue_dir) if not n.startswith("."))
+
+    def _write_foreign_pending_request(self, request_id: str = "other-ui-1") -> Dict[str, Any]:
+        payload = {"request_id": request_id, "action": "sync_now", "params": {"force": True}}
+        settings_ui.atomic_write_json(self.legacy_path, payload)
+        return payload
+
+    def test_free_slot_uses_the_legacy_single_file_so_older_sidecars_keep_working(self) -> None:
+        seen: Dict[str, Any] = {}
+
+        def _old_sidecar() -> None:
+            # Mirrors the pre-queue daemon: read + unlink the single file, publish only `last_action`.
+            deadline = time.monotonic() + 60.0
+            while time.monotonic() < deadline:
+                if self.legacy_path.exists():
+                    req = json.loads(self.legacy_path.read_text(encoding="utf-8"))
+                    self.legacy_path.unlink()
+                    seen.update(req)
+                    settings_ui.atomic_write_json(
+                        self.status_path,
+                        {
+                            "schema_version": 1,
+                            "last_action": {
+                                "request_id": req["request_id"],
+                                "action": req["action"],
+                                "status": "ok",
+                                "message": "done",
+                                "stats": {"updated": 3},
+                            },
+                        },
+                    )
+                    return
+                time.sleep(0.01)
+
+        worker = threading.Thread(target=_old_sidecar, daemon=True)
+        worker.start()
+        code, resp = self.patient_store.dispatch_action({"action": "mark_imported_read"})
+        worker.join(timeout=60)
+        self.assertEqual(code, 200)
+        self.assertTrue(resp["ok"])
+        self.assertEqual(resp["via"], "sidecar")
+        self.assertEqual(resp["result"]["stats"], {"updated": 3})
+        self.assertEqual(seen["request_id"], resp["request_id"])
+        self.assertFalse(self.queue_dir.exists(), "the queue directory is only for contended requests")
+        self.assertEqual(_litter(self.app_dir), [])
+
+    def test_pending_request_of_another_ui_is_never_overwritten(self) -> None:
+        foreign = self._write_foreign_pending_request()
+        seen_names: List[str] = []
+        stop = threading.Event()
+
+        def _observer() -> None:
+            while not stop.is_set():
+                for name in self._queue_names():
+                    if name not in seen_names:
+                        seen_names.append(name)
+                time.sleep(0.01)
+
+        watcher = threading.Thread(target=_observer, daemon=True)
+        watcher.start()
+        try:
+            code, resp = self.store.dispatch_action({"action": "mark_imported_read"})
+        finally:
+            stop.set()
+            watcher.join(timeout=10)
+
+        # No sidecar is running and the CLI fallback is disabled: our request times out ...
+        self.assertEqual(code, 503)
+        self.assertIn("did not pick up", resp["error"])
+        # ... but the other UI's pending request must still be exactly where it was.
+        self.assertTrue(self.legacy_path.exists(), "a pending request of another UI was destroyed")
+        self.assertEqual(json.loads(self.legacy_path.read_text(encoding="utf-8")), foreign)
+        # Ours travelled through one uniquely named queue file and was withdrawn again.
+        self.assertEqual(len(seen_names), 1, seen_names)
+        self.assertRegex(seen_names[0], _QUEUE_FILE_RE)
+        self.assertIn(resp["request_id"], seen_names[0])
+        self.assertEqual(self._queue_names(), [])
+        self.assertEqual(_litter(self.app_dir), [])
+
+    def test_queued_request_is_served_and_its_result_is_found_in_recent_actions(self) -> None:
+        foreign = self._write_foreign_pending_request()
+        seen: Dict[str, Any] = {}
+
+        def _queue_aware_sidecar() -> None:
+            deadline = time.monotonic() + 60.0
+            while time.monotonic() < deadline:
+                names = self._queue_names()
+                if names:
+                    req = _claim_request_file(self.queue_dir / names[0])
+                    if req is None:
+                        continue
+                    seen.update(req)
+                    ours = {
+                        "request_id": req["request_id"],
+                        "action": req["action"],
+                        "status": "ok",
+                        "message": "hidden",
+                        "stats": {"updated": 7},
+                    }
+                    later = {"request_id": "other-ui-2", "action": "sync_now", "status": "ok", "stats": {}}
+                    # A later action already replaced `last_action`; ours only survives in the history.
+                    settings_ui.atomic_write_json(
+                        self.status_path,
+                        {"schema_version": 1, "last_action": later, "recent_actions": [ours, later]},
+                    )
+                    return
+                time.sleep(0.01)
+
+        worker = threading.Thread(target=_queue_aware_sidecar, daemon=True)
+        worker.start()
+        code, resp = self.patient_store.dispatch_action({"action": "hide_imported"})
+        worker.join(timeout=60)
+        self.assertEqual(code, 200)
+        self.assertTrue(resp["ok"])
+        self.assertEqual(resp["via"], "sidecar")
+        self.assertEqual(resp["result"]["stats"], {"updated": 7})
+        self.assertEqual(seen["action"], "hide_imported")
+        self.assertEqual(seen["request_id"], resp["request_id"])
+        self.assertEqual(json.loads(self.legacy_path.read_text(encoding="utf-8")), foreign)
+        self.assertEqual(self._queue_names(), [])
+        self.assertEqual(_litter(self.app_dir), [])
+
+    def test_many_producers_lose_nothing_and_duplicate_nothing(self) -> None:
+        # Four stores on one data directory stand in for four UI processes: they share nothing but the
+        # cross-process action lock.
+        stores = [self.store] + [
+            settings_ui.SettingsStore(self.gemini_dir, self.app_dir, allow_cli_fallback=False) for _ in range(3)
+        ]
+        per_store = 6
+        sent: List[str] = []
+        sent_lock = threading.Lock()
+        consumed: List[str] = []
+        problems: List[str] = []
+        producers_done = threading.Event()
+
+        def _producer(idx: int, store: Any) -> None:
+            try:
+                for i in range(per_store):
+                    rid = str(uuid.uuid4())
+                    with sent_lock:
+                        sent.append(rid)
+                    target = store._enqueue_action_request(
+                        {"request_id": rid, "action": "sync_now", "params": {"n": idx * 100 + i}}
+                    )
+                    if target != self.legacy_path and target.parent != self.queue_dir:
+                        problems.append(f"unexpected request location {target}")
+            except Exception as exc:  # pragma: no cover - only on regression
+                problems.append(f"producer {idx}: {exc!r}")
+
+        def _consumer() -> None:
+            deadline = time.monotonic() + 90.0
+            while time.monotonic() < deadline:
+                req = _consume_one_request(self.app_dir)
+                if req is not None:
+                    consumed.append(str(req.get("request_id")))
+                    continue
+                if producers_done.is_set() and not self.legacy_path.exists() and not self._queue_names():
+                    return
+                time.sleep(0.003)
+            problems.append("consumer timed out")
+
+        consumer = threading.Thread(target=_consumer, daemon=True)
+        consumer.start()
+        producers = [threading.Thread(target=_producer, args=(i, s)) for i, s in enumerate(stores)]
+        for t in producers:
+            t.start()
+        for t in producers:
+            t.join(timeout=120)
+        producers_done.set()
+        consumer.join(timeout=120)
+
+        self.assertEqual(problems, [])
+        self.assertEqual(len(consumed), len(stores) * per_store, "requests were lost or duplicated")
+        self.assertEqual(sorted(consumed), sorted(sent))
+        self.assertFalse(self.legacy_path.exists())
+        self.assertEqual(self._queue_names(), [])
+        self.assertEqual(_litter(self.app_dir), [])
+
+    def test_retract_only_withdraws_our_own_single_slot_request(self) -> None:
+        # Slot now holds somebody else's request (ours was consumed and the slot reused).
+        foreign = self._write_foreign_pending_request("req-B")
+        self.assertFalse(self.store._retract_if_same_request(self.legacy_path, "req-A"))
+        self.assertEqual(json.loads(self.legacy_path.read_text(encoding="utf-8")), foreign)
+        self.assertEqual(self._queue_names(), [])
+        self.assertEqual(_litter(self.app_dir), [])
+
+        # Our own unconsumed request is withdrawn.
+        self.assertTrue(self.store._retract_if_same_request(self.legacy_path, "req-B"))
+        self.assertFalse(self.legacy_path.exists())
+        self.assertEqual(_litter(self.app_dir), [])
+
+        # Nothing left to withdraw: a sidecar got there first.
+        self.assertFalse(self.store._retract_if_same_request(self.legacy_path, "req-B"))
+
+    def test_retract_requeues_a_foreign_request_when_the_slot_was_refilled_meanwhile(self) -> None:
+        foreign = self._write_foreign_pending_request("req-B")
+        newcomer = {"request_id": "req-C", "action": "sync_now", "params": {}}
+        real_read = settings_ui._read_text_bounded
+
+        def _read_and_refill(path: Path, **kwargs: Any) -> str:
+            text = real_read(path, **kwargs)
+            if ".retract." in path.name and not self.legacy_path.exists():
+                # A producer that predates the action lock grabs the slot while we verify the claim.
+                settings_ui.atomic_write_json(self.legacy_path, newcomer)
+            return text
+
+        with mock.patch.object(settings_ui, "_read_text_bounded", _read_and_refill):
+            self.assertFalse(self.store._retract_if_same_request(self.legacy_path, "req-A"))
+
+        self.assertEqual(json.loads(self.legacy_path.read_text(encoding="utf-8")), newcomer)
+        names = self._queue_names()
+        self.assertEqual(len(names), 1, names)
+        self.assertEqual(json.loads((self.queue_dir / names[0]).read_text(encoding="utf-8")), foreign)
+        self.assertEqual(_litter(self.app_dir), [])
+
+    def test_retract_of_a_queued_request(self) -> None:
+        self._write_foreign_pending_request()
+        target = self.store._enqueue_action_request({"request_id": "req-Q", "action": "sync_now", "params": {}})
+        self.assertEqual(target.parent, self.queue_dir)
+        self.assertTrue(self.store._retract_if_same_request(target, "req-Q"))
+        self.assertFalse(target.exists())
+        self.assertFalse(self.store._retract_if_same_request(target, "req-Q"))
+        self.assertTrue(self.legacy_path.exists())
+
+    def test_retract_retries_transient_sharing_violations_and_reports_persistent_ones(self) -> None:
+        real_replace = os.replace
+        real_unlink = Path.unlink
+
+        def _flaky(real: Any, failures: int) -> Any:
+            calls = {"n": 0}
+
+            def _op(*args: Any, **kwargs: Any) -> Any:
+                calls["n"] += 1
+                if calls["n"] <= failures:
+                    raise PermissionError(13, "simulated sharing violation")
+                return real(*args, **kwargs)
+
+            return _op
+
+        no_sleep = mock.patch.object(settings_ui.time, "sleep", lambda _s: None)
+
+        # Single slot: two violations, then the rename goes through.
+        self._write_foreign_pending_request("req-A")
+        with mock.patch.object(settings_ui.os, "replace", _flaky(real_replace, 2)), no_sleep:
+            self.assertTrue(self.store._retract_if_same_request(self.legacy_path, "req-A"))
+        self.assertFalse(self.legacy_path.exists())
+
+        # Single slot: the violation never clears -> the request is still on disk and we must say so.
+        self._write_foreign_pending_request("req-A")
+        with mock.patch.object(settings_ui.os, "replace", _flaky(real_replace, 10**6)), no_sleep:
+            with self.assertRaises(TimeoutError):
+                self.store._retract_if_same_request(self.legacy_path, "req-A")
+        self.assertTrue(self.legacy_path.exists())
+
+        # Queue file: same contract for unlink.
+        target = self.store._enqueue_action_request({"request_id": "req-Q", "action": "sync_now", "params": {}})
+        with mock.patch.object(Path, "unlink", _flaky(real_unlink, 10**6)), no_sleep:
+            with self.assertRaises(TimeoutError):
+                self.store._retract_if_same_request(target, "req-Q")
+        self.assertTrue(target.exists())
+        with mock.patch.object(Path, "unlink", _flaky(real_unlink, 2)), no_sleep:
+            self.assertTrue(self.store._retract_if_same_request(target, "req-Q"))
+        self.assertFalse(target.exists())
+
+    def test_busy_action_lock_fails_fast_without_writing_a_request(self) -> None:
+        holder = settings_ui.CrossProcessFileLock(self.app_dir / ".cli_sync_action_request.lock", wait_seconds=0)
+        self.assertTrue(holder.acquire())
+        try:
+            with mock.patch.object(settings_ui, "CrossProcessFileLock", _short_file_lock()):
+                code, resp = self.store.dispatch_action({"action": "mark_imported_read"})
+        finally:
+            holder.release()
+        self.assertEqual(code, 503)
+        self.assertFalse(resp["ok"])
+        self.assertIn("lock timed out", resp["error"])
+        self.assertFalse(self.legacy_path.exists())
+        self.assertEqual(self._queue_names(), [])
+
+    def test_request_that_cannot_be_withdrawn_is_reported_and_never_run_twice(self) -> None:
+        store = settings_ui.SettingsStore(
+            self.gemini_dir,
+            self.app_dir,
+            allow_cli_fallback=True,
+            sidecar_wait_seconds=0.3,
+            sidecar_exec_wait_seconds=1.0,
+        )
+        fallback_calls: List[str] = []
+
+        def _fake_fallback(action: str, _params: Dict[str, Any]) -> Dict[str, Any]:
+            fallback_calls.append(action)
+            return {"ok": True, "via": "cli_fallback"}
+
+        store._run_cli_fallback = _fake_fallback  # type: ignore[method-assign]
+
+        # Another process takes the action lock right after our request was published and keeps it
+        # past the pickup window (taken from inside the first result poll, so the order is fixed).
+        holder = settings_ui.CrossProcessFileLock(store.action_lock_path, wait_seconds=30.0)
+        real_find = store._find_completed_action
+        state = {"held": False}
+
+        def _find_then_block(request_id: str) -> Optional[Dict[str, Any]]:
+            if not state["held"]:
+                state["held"] = holder.acquire()
+            return real_find(request_id)
+
+        store._find_completed_action = _find_then_block  # type: ignore[method-assign]
+        try:
+            with mock.patch.object(settings_ui, "CrossProcessFileLock", _short_file_lock()):
+                code, resp = store.dispatch_action({"action": "mark_imported_read"})
+        finally:
+            holder.release()
+        self.assertTrue(state["held"], "test setup: the competing lock holder never got the lock")
+        self.assertEqual(code, 503)
+        self.assertFalse(resp["ok"])
+        self.assertIn("may still run", resp["error"])
+        # The request is still published, so running the CLI fallback as well could execute it twice.
+        self.assertEqual(fallback_calls, [])
+        self.assertEqual(json.loads(self.legacy_path.read_text(encoding="utf-8"))["request_id"], resp["request_id"])
+
+        # Once the lock is free again the same store works normally (fallback, since no sidecar runs).
+        self.legacy_path.unlink()
+        code, resp = store.dispatch_action({"action": "mark_imported_read"})
+        self.assertEqual(code, 200)
+        self.assertEqual(resp["via"], "cli_fallback")
+        self.assertEqual(fallback_calls, ["mark_imported_read"])
+        self.assertFalse(self.legacy_path.exists())
+
+    def test_completed_action_lookup_accepts_last_action_and_recent_actions(self) -> None:
+        old_entry = {"request_id": "req-1", "action": "hide_imported", "status": "ok"}
+        new_entry = {"request_id": "req-2", "action": "sync_now", "status": "ok"}
+
+        # Older sidecars only publish `last_action`.
+        settings_ui.atomic_write_json(self.status_path, {"last_action": new_entry})
+        self.assertEqual(self.store._find_completed_action("req-2"), new_entry)
+        self.assertIsNone(self.store._find_completed_action("req-1"))
+
+        # Newer sidecars keep a bounded history so a result is not lost to the next action.
+        settings_ui.atomic_write_json(
+            self.status_path, {"last_action": new_entry, "recent_actions": [old_entry, new_entry]}
+        )
+        self.assertEqual(self.store._find_completed_action("req-1"), old_entry)
+        self.assertEqual(self.store._find_completed_action("req-2"), new_entry)
+        self.assertIsNone(self.store._find_completed_action("req-3"))
+
+        # Malformed history is ignored instead of breaking the poll loop.
+        for junk in ("nope", {"request_id": "req-1"}, [None, 7, "req-1", ["req-1"]]):
+            settings_ui.atomic_write_json(self.status_path, {"last_action": None, "recent_actions": junk})
+            self.assertIsNone(self.store._find_completed_action("req-1"))
+
+
+class ActionDispatchHttpTests(_IsolatedServerCase):
+    def test_lock_timeout_escaping_dispatch_is_answered_with_json_503(self) -> None:
+        server = self._start_server()
+
+        def _busy(_raw: Any) -> Tuple[int, Dict[str, Any]]:
+            raise TimeoutError("Timed out acquiring file lock: synthetic")
+
+        with mock.patch.object(server.store, "dispatch_action", _busy):
+            status, headers, body = _http_request(
+                server.bound_port,
+                "POST",
+                "/api/action",
+                body=json.dumps({"action": "sync_now"}).encode("utf-8"),
+                headers={"X-Sidecar-Token": server.auth_token},
+            )
+        self.assertEqual(status, 503)
+        self.assertIn("application/json", headers.get("content-type", ""))
+        payload = json.loads(body.decode("utf-8"))
+        self.assertFalse(payload["ok"])
+        self.assertIn("lock", payload["error"])
 
 
 if __name__ == "__main__":
