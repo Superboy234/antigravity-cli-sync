@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -18,10 +19,12 @@ from typing import Any, Dict, Optional, Tuple
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 UI_DIR = REPO_ROOT / "ui"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+for _p in (SCRIPTS_DIR, REPO_ROOT / "tests"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import settings_ui  # noqa: E402
+from test_cli_to_app_sync import _create_synthetic_cli_conv  # noqa: E402
 
 
 def _http_request(
@@ -650,10 +653,19 @@ class V12FeaturesTests(unittest.TestCase):
             (app_dir / "annotations").mkdir(parents=True)
             (gemini_dir / "antigravity-cli" / "conversations").mkdir(parents=True)
 
-            # Create 3 App DB placeholders (2 shifted, 1 unshifted)
-            (app_dir / "conversations" / "app-shifted-new.db").write_bytes(b"db1")
-            (app_dir / "conversations" / "app-shifted-legacy.db").write_bytes(b"db2")
-            (app_dir / "conversations" / "app-normal.db").write_bytes(b"db3")
+            # 3 real clones (2 shifted, 1 unshifted) with live CLI sources: a clone without a
+            # readable source or database is protected from pruning
+            for cli_id, app_id, last_sec in (
+                ("cli-1", "app-shifted-new", 1796800123),
+                ("cli-2", "app-shifted-legacy", 1796700000),
+                ("cli-3", "app-normal", 1796600000),
+            ):
+                # The fixture's newest timestamp is 24 s after `created_sec` with 2 steps
+                _cid, src = _create_synthetic_cli_conv(
+                    gemini_dir, created_sec=last_sec - 24, step_count=2
+                )
+                src = src.rename(src.with_name(f"{cli_id}.db"))
+                shutil.copy2(src, app_dir / "conversations" / f"{app_id}.db")
 
             map_path = app_dir / "cli_import_map.json"
             map_payload = {

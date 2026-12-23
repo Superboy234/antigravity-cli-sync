@@ -32,6 +32,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import datetime
 import fnmatch
@@ -50,7 +51,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from decode_proto_wire import (
     MIN_TIMESTAMP_EPOCH,
@@ -1100,7 +1101,7 @@ def load_cli_previews(cli_summary_db: Path) -> Dict[str, Tuple[str, str]]:
     if not cli_summary_db.exists():
         return res
     try:
-        with tempfile.TemporaryDirectory(prefix="agy_sync_sum_") as tmp:
+        with _snapshot_dir("agy_sync_sum_") as tmp:
             snap = Path(tmp) / "summary.db"
             sqlite_safe_backup(cli_summary_db, snap)
             con = sqlite3.connect(str(snap))
@@ -1462,6 +1463,20 @@ def _remove_sqlite_files(db_path: Path) -> None:
             pass
 
 
+@contextlib.contextmanager
+def _snapshot_dir(prefix: str) -> Iterator[Path]:
+    """Private temp directory whose cleanup never raises.
+
+    On Windows a virus scanner can still hold the snapshot when it is deleted; that must not
+    discard a value that was already read correctly.
+    """
+    path = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield Path(path)
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def _copy_sqlite_stable(src_db: Path, dst_db: Path, *, attempts: int = 3) -> None:
     """Lock-free snapshot: copy `.db` (+ `-wal`) and retry until the source did not change meanwhile.
 
@@ -1531,7 +1546,7 @@ def sqlite_safe_backup(src_db: Path, dst_db: Path) -> None:
 
 def inspect_conv_db(src_db: Path) -> Tuple[int, Optional[str], List[str], Optional[int], Optional[str]]:
     """Return (step_count, project_id, workspace_uris, interaction_mode, trajectory_id)."""
-    with tempfile.TemporaryDirectory(prefix="agy_inspect_") as tmp:
+    with _snapshot_dir("agy_inspect_") as tmp:
         snap = Path(tmp) / "conv.db"
         sqlite_safe_backup(src_db, snap)
         con = sqlite3.connect(str(snap))
@@ -1557,7 +1572,7 @@ def count_steps_readonly(db_path: Path) -> Optional[int]:
     if not db_path.exists():
         return None
     try:
-        with tempfile.TemporaryDirectory(prefix="agy_cnt_") as tmp:
+        with _snapshot_dir("agy_cnt_") as tmp:
             snap = Path(tmp) / "conv.db"
             _copy_sqlite_stable(db_path, snap)
             con = sqlite3.connect(str(snap))
@@ -1577,7 +1592,7 @@ def read_db_max_timestamp(db_path: Path) -> int:
         return 0
     max_sec = 0
     try:
-        with tempfile.TemporaryDirectory(prefix="agy_ts_") as tmp:
+        with _snapshot_dir("agy_ts_") as tmp:
             snap = Path(tmp) / "conv.db"
             _copy_sqlite_stable(db_path, snap)
             con = sqlite3.connect(str(snap))
@@ -2112,16 +2127,41 @@ def resolve_source_last_modified_sec(src_db: Path, fallback_mtime_ns: int = 0) -
     return 0
 
 
-def _detect_protected_reason(app_dir: Path, app_uuid: str, rec: Dict[str, Any]) -> Optional[str]:
-    """Return protection reason if an App clone was modified, opened, pinned, or starred by the user."""
+def _app_clone_diverged(app_steps: Optional[int], prev_steps: int) -> bool:
+    """True when the App copy may hold user content; an unknown step count counts as yes."""
+    return app_steps is None or app_steps > prev_steps
+
+
+def _detect_protected_reason(
+    app_dir: Path,
+    app_uuid: str,
+    rec: Dict[str, Any],
+    *,
+    src_db: Path,
+    count_steps: Callable[[Path], Optional[int]] = count_steps_readonly,
+) -> Optional[str]:
+    """Return why an App clone must not be removed, or None when removing it loses nothing.
+
+    Fails closed: whatever cannot be verified is protected. A clone whose CLI source is gone
+    is the last copy of that conversation.
+    """
+    if not src_db.exists():
+        return "source_missing"
     if is_conversation_locked(app_dir / "presence", app_uuid):
         return "locked"
-    app_db = app_dir / "conversations" / f"{app_uuid}.db"
-    prev_steps = _record_int(rec, "steps")
-    app_steps = count_steps_readonly(app_db)
-    if app_steps is not None and app_steps > prev_steps:
+    app_steps = count_steps(app_dir / "conversations" / f"{app_uuid}.db")
+    if app_steps is None:
+        return "unreadable"
+    if _app_clone_diverged(app_steps, _record_int(rec, "steps")):
         return "diverged"
-    ann = read_pbtxt_metadata(app_dir / "annotations" / f"{app_uuid}.pbtxt")
+    ann_path = app_dir / "annotations" / f"{app_uuid}.pbtxt"
+    try:
+        _read_text_prefix(ann_path, max_bytes=1)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "unreadable"
+    ann = read_pbtxt_metadata(ann_path)
     if ann.get("pinned"):
         return "pinned"
     if ann.get("starred"):
@@ -2179,6 +2219,7 @@ def evaluate_prune_candidates(
     project_names = load_project_name_map(gemini_dir / "config" / "projects")
     previews = load_cli_previews(cli_dir / "conversation_summaries.db")
 
+    unreadable_ids: Set[str] = set()
     alive_entries: List[Tuple[str, Dict[str, Any], int, Optional[str]]] = []
     # (cli_uuid, rec, source_ts_sec, filter_reason_or_None)
     for old_uuid, rec in import_map.items():
@@ -2197,6 +2238,7 @@ def evaluate_prune_candidates(
         uris: List[str] = []
         orig_proj = rec.get("orig_project_id")
         target_proj = rec.get("target_project_id")
+        inspected = False
         if src_db.exists():
             try:
                 s_steps, s_proj, s_uris, s_mode, _ = inspect_conv_db(src_db)
@@ -2205,6 +2247,7 @@ def evaluate_prune_candidates(
                 uris = s_uris
                 if mode is None:
                     mode = s_mode
+                inspected = True
             except Exception:
                 pass
 
@@ -2231,6 +2274,9 @@ def evaluate_prune_candidates(
                 source_ts_sec=src_ts,
                 now_sec=cur_now,
             )
+            if reason is not None and not inspected and src_db.exists():
+                # Judged without its workspace list, so the verdict proves nothing.
+                unreadable_ids.add(old_uuid)
 
         alive_entries.append((old_uuid, rec, src_ts, reason))
 
@@ -2258,7 +2304,12 @@ def evaluate_prune_candidates(
             continue
 
         app_uuid = str(rec.get("app_uuid") or "")
-        prot = _detect_protected_reason(app_dir, app_uuid, rec)
+        if old_uuid in unreadable_ids:
+            prot: Optional[str] = "unreadable"
+        else:
+            prot = _detect_protected_reason(
+                app_dir, app_uuid, rec, src_db=cli_dir / "conversations" / f"{old_uuid}.db"
+            )
         if prot and not include_protected:
             protected_ids.append(old_uuid)
             protected_reasons[prot] = protected_reasons.get(prot, 0) + 1
@@ -2571,12 +2622,10 @@ def _run_batch_action(
                         continue
 
                     # App-side divergence guard: never replace if user extended or opened in App
-                    prev_steps = int(rec.get("steps") or 0)
                     if is_conversation_locked(app_dir / "presence", app_uuid):
                         stats["skipped_diverged"] += 1
                         continue
-                    app_steps = count_steps_readonly(app_db)
-                    if app_steps is not None and app_steps > prev_steps:
+                    if _app_clone_diverged(count_steps_readonly(app_db), _record_int(rec, "steps")):
                         stats["skipped_diverged"] += 1
                         continue
 
@@ -2973,7 +3022,7 @@ def run_sync_pass(
                 stats["skipped_diverged"] += 1
                 continue
             app_steps = count_steps_readonly(app_db)
-            if app_steps is not None and app_steps > prev_steps:
+            if _app_clone_diverged(app_steps, prev_steps):
                 stats["skipped_diverged"] += 1
                 continue
 
