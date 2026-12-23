@@ -23,6 +23,7 @@ for _p in (SCRIPTS_DIR, REPO_ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+import cli_to_app_sync  # noqa: E402
 import settings_ui  # noqa: E402
 from test_cli_to_app_sync import _create_synthetic_cli_conv  # noqa: E402
 
@@ -421,10 +422,10 @@ class SettingsUIHttpAndSecurityTests(unittest.TestCase):
             status_path = self.app_dir / "cli_sync_status.json"
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
-                if req_path.exists():
-                    req = json.loads(req_path.read_text(encoding="utf-8"))
+                taken = cli_to_app_sync.consume_action_request(req_path)  # as the daemon does it
+                if taken is not None and taken[0] is not None:
+                    req = taken[0]
                     seen_req.update(req)
-                    req_path.unlink()
                     settings_ui.atomic_write_json(
                         status_path,
                         {
