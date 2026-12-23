@@ -957,13 +957,15 @@ def load_cli_previews(cli_summary_db: Path) -> Dict[str, Tuple[str, str]]:
             if wal.exists():
                 shutil.copy2(wal, Path(str(snap) + "-wal"))
             con = sqlite3.connect(str(snap))
-            con.execute("PRAGMA query_only = ON")
-            for cid, title, preview in con.execute(
-                "SELECT conversation_id, COALESCE(title, ''), COALESCE(preview, '') "
-                "FROM conversation_summaries"
-            ):
-                res[cid] = (title, preview)
-            con.close()
+            try:
+                con.execute("PRAGMA query_only = ON")
+                for cid, title, preview in con.execute(
+                    "SELECT conversation_id, COALESCE(title, ''), COALESCE(preview, '') "
+                    "FROM conversation_summaries"
+                ):
+                    res[cid] = (title, preview)
+            finally:
+                con.close()
     except Exception:
         pass
     return res
@@ -1298,12 +1300,14 @@ def inspect_conv_db(src_db: Path) -> Tuple[int, Optional[str], List[str], Option
         if wal.exists():
             shutil.copy2(wal, Path(str(snap) + "-wal"))
         con = sqlite3.connect(str(snap))
-        con.execute("PRAGMA query_only = ON")
-        steps = con.execute("SELECT COUNT(*) FROM steps").fetchone()[0]
-        meta_row = con.execute("SELECT trajectory_id FROM trajectory_meta LIMIT 1").fetchone()
-        traj_id = meta_row[0] if meta_row else None
-        row = con.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
-        con.close()
+        try:
+            con.execute("PRAGMA query_only = ON")
+            steps = con.execute("SELECT COUNT(*) FROM steps").fetchone()[0]
+            meta_row = con.execute("SELECT trajectory_id FROM trajectory_meta LIMIT 1").fetchone()
+            traj_id = meta_row[0] if meta_row else None
+            row = con.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
+        finally:
+            con.close()
     if row and row[0]:
         proj, uris, mode = parse_metadata_blob(row[0])
         return steps, proj, uris, mode, traj_id
@@ -1321,9 +1325,11 @@ def count_steps_readonly(db_path: Path) -> Optional[int]:
             if wal.exists():
                 shutil.copy2(wal, Path(str(snap) + "-wal"))
             con = sqlite3.connect(str(snap))
-            con.execute("PRAGMA query_only = ON")
-            n = con.execute("SELECT COUNT(*) FROM steps").fetchone()[0]
-            con.close()
+            try:
+                con.execute("PRAGMA query_only = ON")
+                n = con.execute("SELECT COUNT(*) FROM steps").fetchone()[0]
+            finally:
+                con.close()
             return int(n)
     except Exception:
         return None
@@ -1342,8 +1348,8 @@ def read_db_max_timestamp(db_path: Path) -> int:
             if wal.exists():
                 shutil.copy2(wal, Path(str(snap) + "-wal"))
             con = sqlite3.connect(str(snap))
-            con.execute("PRAGMA query_only = ON")
             try:
+                con.execute("PRAGMA query_only = ON")
                 row = con.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
                 if row and row[0]:
                     _, t_sec = shift_nested_timestamp_fields(
@@ -1591,107 +1597,119 @@ def clone_or_update_conversation(
     tmp_db = app_convs / f".{app_uuid}.{os.getpid()}.db.tmp"
     final_db = app_convs / f"{app_uuid}.db"
 
-    sqlite_safe_backup(src_db, tmp_db)
-
     shift_seconds = (max(MIN_SORT_YEARS, int(sort_to_bottom_years)) * SECONDS_PER_YEAR) if sort_to_bottom else 0
     max_ts_sec = 0
 
-    con = sqlite3.connect(str(tmp_db))
+    replaced = False
     try:
-        con.execute(
-            "UPDATE trajectory_meta SET trajectory_id = ?, cascade_id = ?, source = 1",
-            (traj_id, app_uuid),
-        )
-        row = con.execute("SELECT id, data FROM trajectory_metadata_blob LIMIT 1").fetchone()
-        if row and row[1]:
-            replacements: Dict[int, bytes] = {6: app_uuid.encode("utf-8")}
-            if target_project_id:
-                replacements[18] = target_project_id.encode("utf-8")
-            new_blob = rewrite_length_delimited_fields(
-                bytes(row[1]), replacements, insert_missing=bool(target_project_id)
-            )
-            new_blob, traj_ts = shift_nested_timestamp_fields(
-                new_blob,
-                {TRAJECTORY_CREATED_AT_FIELD},
-                shift_seconds,
-                min_epoch=MIN_TIMESTAMP_EPOCH,
-            )
-            if traj_ts > max_ts_sec:
-                max_ts_sec = traj_ts
+        sqlite_safe_backup(src_db, tmp_db)
+
+        con = sqlite3.connect(str(tmp_db))
+        try:
             con.execute(
-                "UPDATE trajectory_metadata_blob SET data = ? WHERE id = ?",
-                (new_blob, row[0]),
+                "UPDATE trajectory_meta SET trajectory_id = ?, cascade_id = ?, source = 1",
+                (traj_id, app_uuid),
             )
+            row = con.execute("SELECT id, data FROM trajectory_metadata_blob LIMIT 1").fetchone()
+            if row and row[1]:
+                replacements: Dict[int, bytes] = {6: app_uuid.encode("utf-8")}
+                if target_project_id:
+                    replacements[18] = target_project_id.encode("utf-8")
+                new_blob = rewrite_length_delimited_fields(
+                    bytes(row[1]), replacements, insert_missing=bool(target_project_id)
+                )
+                new_blob, traj_ts = shift_nested_timestamp_fields(
+                    new_blob,
+                    {TRAJECTORY_CREATED_AT_FIELD},
+                    shift_seconds,
+                    min_epoch=MIN_TIMESTAMP_EPOCH,
+                )
+                if traj_ts > max_ts_sec:
+                    max_ts_sec = traj_ts
+                con.execute(
+                    "UPDATE trajectory_metadata_blob SET data = ? WHERE id = ?",
+                    (new_blob, row[0]),
+                )
 
-        # Inspect or shift step timestamps in both `steps.metadata` and `steps.step_payload` (field 5)
-        step_cols = {r[1] for r in con.execute("PRAGMA table_info(steps)").fetchall()}
-        has_meta = "metadata" in step_cols
-        has_payload = "step_payload" in step_cols
-        if has_meta or has_payload:
-            sel_meta = "metadata" if has_meta else "NULL"
-            sel_payload = "step_payload" if has_payload else "NULL"
-            pending_updates: List[Tuple[Any, ...]] = []
-            for rowid, meta_blob, payload_blob in con.execute(
-                f"SELECT rowid, {sel_meta}, {sel_payload} FROM steps"
-            ):
-                new_meta = meta_blob
-                new_payload = payload_blob
-                changed = False
-                if meta_blob:
-                    m_bytes = bytes(meta_blob)
-                    shifted_m, m_sec = shift_nested_timestamp_fields(
-                        m_bytes,
-                        STEP_METADATA_TIMESTAMP_FIELDS,
-                        shift_seconds,
-                        min_epoch=MIN_TIMESTAMP_EPOCH,
-                    )
-                    if m_sec > max_ts_sec:
-                        max_ts_sec = m_sec
-                    if shift_seconds > 0 and shifted_m != m_bytes:
-                        new_meta = shifted_m
-                        changed = True
-                if payload_blob:
-                    p_bytes = bytes(payload_blob)
-                    shifted_p, p_sec = shift_step_payload_timestamps(
-                        p_bytes,
-                        STEP_METADATA_TIMESTAMP_FIELDS,
-                        shift_seconds,
-                        metadata_field=STEP_PAYLOAD_METADATA_FIELD,
-                        min_epoch=MIN_TIMESTAMP_EPOCH,
-                    )
-                    if p_sec > max_ts_sec:
-                        max_ts_sec = p_sec
-                    if shift_seconds > 0 and shifted_p != p_bytes:
-                        new_payload = shifted_p
-                        changed = True
-                if changed:
+            # Inspect or shift step timestamps in both `steps.metadata` and `steps.step_payload` (field 5)
+            step_cols = {r[1] for r in con.execute("PRAGMA table_info(steps)").fetchall()}
+            has_meta = "metadata" in step_cols
+            has_payload = "step_payload" in step_cols
+            if has_meta or has_payload:
+                sel_meta = "metadata" if has_meta else "NULL"
+                sel_payload = "step_payload" if has_payload else "NULL"
+                pending_updates: List[Tuple[Any, ...]] = []
+                for rowid, meta_blob, payload_blob in con.execute(
+                    f"SELECT rowid, {sel_meta}, {sel_payload} FROM steps"
+                ):
+                    new_meta = meta_blob
+                    new_payload = payload_blob
+                    changed = False
+                    if meta_blob:
+                        m_bytes = bytes(meta_blob)
+                        shifted_m, m_sec = shift_nested_timestamp_fields(
+                            m_bytes,
+                            STEP_METADATA_TIMESTAMP_FIELDS,
+                            shift_seconds,
+                            min_epoch=MIN_TIMESTAMP_EPOCH,
+                        )
+                        if m_sec > max_ts_sec:
+                            max_ts_sec = m_sec
+                        if shift_seconds > 0 and shifted_m != m_bytes:
+                            new_meta = shifted_m
+                            changed = True
+                    if payload_blob:
+                        p_bytes = bytes(payload_blob)
+                        shifted_p, p_sec = shift_step_payload_timestamps(
+                            p_bytes,
+                            STEP_METADATA_TIMESTAMP_FIELDS,
+                            shift_seconds,
+                            metadata_field=STEP_PAYLOAD_METADATA_FIELD,
+                            min_epoch=MIN_TIMESTAMP_EPOCH,
+                        )
+                        if p_sec > max_ts_sec:
+                            max_ts_sec = p_sec
+                        if shift_seconds > 0 and shifted_p != p_bytes:
+                            new_payload = shifted_p
+                            changed = True
+                    if changed:
+                        if has_meta and has_payload:
+                            pending_updates.append((new_meta, new_payload, rowid))
+                        elif has_meta:
+                            pending_updates.append((new_meta, rowid))
+                        elif has_payload:
+                            pending_updates.append((new_payload, rowid))
+
+                if pending_updates:
                     if has_meta and has_payload:
-                        pending_updates.append((new_meta, new_payload, rowid))
+                        con.executemany(
+                            "UPDATE steps SET metadata = ?, step_payload = ? WHERE rowid = ?",
+                            pending_updates,
+                        )
                     elif has_meta:
-                        pending_updates.append((new_meta, rowid))
+                        con.executemany("UPDATE steps SET metadata = ? WHERE rowid = ?", pending_updates)
                     elif has_payload:
-                        pending_updates.append((new_payload, rowid))
+                        con.executemany("UPDATE steps SET step_payload = ? WHERE rowid = ?", pending_updates)
 
-            if pending_updates:
-                if has_meta and has_payload:
-                    con.executemany(
-                        "UPDATE steps SET metadata = ?, step_payload = ? WHERE rowid = ?",
-                        pending_updates,
-                    )
-                elif has_meta:
-                    con.executemany("UPDATE steps SET metadata = ? WHERE rowid = ?", pending_updates)
-                elif has_payload:
-                    con.executemany("UPDATE steps SET step_payload = ? WHERE rowid = ?", pending_updates)
+            con.commit()
+        finally:
+            con.close()
 
-        con.commit()
+        for suffix in ("-wal", "-shm"):
+            aux = Path(str(tmp_db) + suffix)
+            if aux.exists():
+                aux.unlink()
+        tmp_db.replace(final_db)
+        replaced = True
     finally:
-        con.close()
-
-    for suffix in ("-wal", "-shm"):
-        aux = Path(str(tmp_db) + suffix)
-        if aux.exists():
-            aux.unlink()
-    tmp_db.replace(final_db)
+        if not replaced:
+            for suffix in ("", "-wal", "-shm"):
+                aux = Path(str(tmp_db) + suffix)
+                try:
+                    if aux.exists():
+                        aux.unlink()
+                except OSError:
+                    pass
     app_mtime_ns = final_db.stat().st_mtime_ns
 
     if copy_brain:

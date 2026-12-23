@@ -1469,6 +1469,38 @@ class TestSyncReadabilityAndSafety(unittest.TestCase):
         )
         self.assertEqual(rc_prev, 0)
 
+    def test_sqlite_temp_cleanup_on_missing_tables_no_handle_leak(self) -> None:
+        (self.cli_dir / "conversations").mkdir(parents=True, exist_ok=True)
+        empty_db = self.cli_dir / "conversations" / f"{uuid.uuid4()}.db"
+        con = sqlite3.connect(str(empty_db))
+        con.execute("CREATE TABLE unrelated (id INTEGER)")
+        con.commit()
+        con.close()
+
+        empty_summary = self.cli_dir / "conversation_summaries.db"
+        con2 = sqlite3.connect(str(empty_summary))
+        con2.execute("CREATE TABLE unrelated (id INTEGER)")
+        con2.commit()
+        con2.close()
+
+        scratch_tmp = self.gemini_dir / "_isolated_tmp"
+        scratch_tmp.mkdir(parents=True, exist_ok=True)
+        old_tempdir = tempfile.tempdir
+        tempfile.tempdir = str(scratch_tmp)
+        try:
+            # Must raise sqlite3.OperationalError, NOT PermissionError [WinError 32]
+            with self.assertRaises(sqlite3.OperationalError):
+                sync_mod.inspect_conv_db(empty_db)
+
+            self.assertIsNone(sync_mod.count_steps_readonly(empty_db))
+            self.assertEqual(sync_mod.load_cli_previews(empty_summary), {})
+            self.assertEqual(sync_mod.read_db_max_timestamp(empty_db), 0)
+
+            leaked = list(scratch_tmp.glob("agy_*"))
+            self.assertEqual(leaked, [], f"Leaked temporary directories: {leaked}")
+        finally:
+            tempfile.tempdir = old_tempdir
+
 
 if __name__ == "__main__":
     unittest.main()
