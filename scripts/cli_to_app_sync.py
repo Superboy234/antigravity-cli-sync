@@ -1333,14 +1333,16 @@ def read_title_from_pbtxt(pbtxt_path: Path) -> Optional[str]:
 
 def read_pbtxt_metadata(pbtxt_path: Path) -> Dict[str, Any]:
     """Parse known fields from single-line or multi-line `.pbtxt` without losing unknown ones."""
-    info: Dict[str, Any] = {}
     if not pbtxt_path.exists():
-        return info
+        return {}
     try:
-        txt = _read_text_prefix(pbtxt_path, max_bytes=MAX_PBTXT_BYTES)
+        return _parse_pbtxt_metadata(_read_text_prefix(pbtxt_path, max_bytes=MAX_PBTXT_BYTES))
     except Exception:
-        return info
+        return {}
 
+
+def _parse_pbtxt_metadata(txt: str) -> Dict[str, Any]:
+    info: Dict[str, Any] = {}
     tags: List[str] = []
     for field, raw_val, _full in _scan_pbtxt_entries(txt):
         if field == "title":
@@ -1381,14 +1383,16 @@ def patch_pbtxt_file(
     inbox_resolved_sec: Optional[int] = None,
     archived: Optional[bool] = None,
     add_tags: Optional[List[str]] = None,
+    base_text: Optional[str] = None,
 ) -> None:
     """Update selected fields in a single-line or multi-line `.pbtxt` file while preserving all others.
 
     Raises (OSError / ValueError) and leaves the file untouched when an existing file cannot be
     read in full: rewriting from a partial or empty view would silently drop the App's own fields.
+    A caller that already read the current content passes it as `base_text`.
     """
-    txt = ""
-    if pbtxt_path.exists():
+    txt = base_text or ""
+    if base_text is None and pbtxt_path.exists():
         txt = _read_text_bounded(pbtxt_path, max_bytes=MAX_PBTXT_BYTES).replace("\r\n", "\n")
 
     entries = _scan_pbtxt_entries(txt)
@@ -1870,8 +1874,14 @@ def clone_or_update_conversation(
 ) -> Tuple[str, str, Optional[str], int, int]:
     """Write or atomically update cloned conversation in App dir.
 
+    A new clone becomes visible to the App only when its database appears, so that is the last
+    step; any failure before it removes everything written for the new id. An in-place update
+    reads all it needs first. Once its database is replaced the update counts as done, because
+    raising then would leave the App copy ahead of the import map.
+
     Returns `(app_uuid, trajectory_id, effective_title, app_db_mtime_ns, max_ts_sec)`.
     """
+    is_new_clone = existing_app_uuid is None
     app_uuid = existing_app_uuid or str(uuid.uuid4())
     traj_id = existing_traj_id or str(uuid.uuid4())
 
@@ -1879,6 +1889,20 @@ def clone_or_update_conversation(
     app_convs.mkdir(parents=True, exist_ok=True)
     tmp_db = app_convs / f".{app_uuid}.{os.getpid()}.db.tmp"
     final_db = app_convs / f"{app_uuid}.db"
+
+    src_ann = cli_dir / "annotations" / f"{old_uuid}.pbtxt"
+    dst_ann = app_dir / "annotations" / f"{app_uuid}.pbtxt"
+    dst_ann_existed = dst_ann.exists()
+    # None: the App's own annotation is damaged and must be left as it is
+    ann_text: Optional[str] = ""
+    try:
+        ann_text = _read_text_bounded(
+            dst_ann if dst_ann_existed else src_ann, max_bytes=MAX_PBTXT_BYTES
+        ).replace("\r\n", "\n")
+    except FileNotFoundError:
+        pass
+    except ValueError:  # not UTF-8 or oversized: no reason to withhold the conversation
+        ann_text = None if dst_ann_existed else ""
 
     shift_seconds = (max(MIN_SORT_YEARS, int(sort_to_bottom_years)) * SECONDS_PER_YEAR) if sort_to_bottom else 0
     max_ts_sec = 0
@@ -1982,8 +2006,77 @@ def clone_or_update_conversation(
             aux = Path(str(tmp_db) + suffix)
             if aux.exists():
                 aux.unlink()
+
+        effective_title = compose_title(src_ann, title_hint, uris, auto_title)
+        existing_app_title: Optional[str] = None
+        if not is_new_import and dst_ann_existed:
+            existing_app_title = (
+                read_title_from_pbtxt(dst_ann)
+                if ann_text is None
+                else _parse_pbtxt_metadata(ann_text).get("title")
+            )
+        if force_title:
+            effective_title = force_title
+        elif existing_app_title:
+            effective_title = existing_app_title
+
+        now_sec = int(time.time())
+        view_sec: Optional[int] = None
+        clear_unread = False
+        if auto_mark_read:
+            view_sec = max(max_ts_sec + 60, now_sec)
+            clear_unread = True
+        elif preserved_disk_meta and preserved_disk_meta.get("last_user_view_time_sec"):
+            view_sec = int(preserved_disk_meta["last_user_view_time_sec"])
+
+        resolved_sec: Optional[int] = None
+        if inbox_auto_resolve:
+            resolved_sec = max(max_ts_sec + 60, now_sec)
+        elif preserved_disk_meta and preserved_disk_meta.get("inbox_resolved_at_sec"):
+            resolved_sec = int(preserved_disk_meta["inbox_resolved_at_sec"])
+
+        want_archived: Optional[bool] = None
+        if preserved_disk_meta and "archived" in preserved_disk_meta:
+            want_archived = bool(preserved_disk_meta["archived"])
+        elif is_new_import and archive_on_import:
+            want_archived = True
+
+        def write_side_files() -> None:
+            dst_brain = app_dir / "brain" / app_uuid
+            if copy_brain:
+                sync_brain_incremental(cli_dir / "brain" / old_uuid, dst_brain)
+            if extra_src_brain and extra_src_brain.exists() and extra_src_brain != dst_brain:
+                sync_brain_incremental(extra_src_brain, dst_brain)
+            has_changes = (
+                any(x is not None for x in (effective_title, view_sec, resolved_sec, want_archived))
+                or clear_unread
+                or bool(import_tags)
+            )
+            if ann_text is not None and (has_changes or (ann_text and not dst_ann_existed)):
+                patch_pbtxt_file(
+                    dst_ann,
+                    title=effective_title,
+                    last_user_view_sec=view_sec,
+                    clear_marked_as_unread=clear_unread,
+                    inbox_resolved_sec=resolved_sec,
+                    archived=want_archived,
+                    add_tags=import_tags or None,
+                    base_text=ann_text,
+                )
+
+        if is_new_clone:
+            write_side_files()
         tmp_db.replace(final_db)
         replaced = True
+        if not is_new_clone:
+            try:
+                write_side_files()
+            except Exception as exc:
+                print(
+                    f"[WARN] Updated {app_uuid[:8]}.. but not its annotations or artifacts: {exc}",
+                    flush=True,
+                )
+        app_mtime_ns = final_db.stat().st_mtime_ns
     finally:
         if not replaced:
             for suffix in ("", "-wal", "-shm"):
@@ -1993,63 +2086,8 @@ def clone_or_update_conversation(
                         aux.unlink()
                 except OSError:
                     pass
-    app_mtime_ns = final_db.stat().st_mtime_ns
-
-    if copy_brain:
-        sync_brain_incremental(cli_dir / "brain" / old_uuid, app_dir / "brain" / app_uuid)
-    if extra_src_brain and extra_src_brain.exists() and extra_src_brain != (app_dir / "brain" / app_uuid):
-        sync_brain_incremental(extra_src_brain, app_dir / "brain" / app_uuid)
-
-    src_ann = cli_dir / "annotations" / f"{old_uuid}.pbtxt"
-    app_ann_dir = app_dir / "annotations"
-    app_ann_dir.mkdir(parents=True, exist_ok=True)
-    dst_ann = app_ann_dir / f"{app_uuid}.pbtxt"
-
-    dst_existed = dst_ann.exists()
-    if src_ann.exists() and not dst_existed:
-        shutil.copy2(src_ann, dst_ann)
-
-    effective_title = compose_title(src_ann, title_hint, uris, auto_title)
-    existing_app_title = read_title_from_pbtxt(dst_ann) if (not is_new_import and dst_existed) else None
-    if force_title:
-        effective_title = force_title
-    elif existing_app_title:
-        effective_title = existing_app_title
-
-    now_sec = int(time.time())
-    view_sec: Optional[int] = None
-    clear_unread = False
-    if auto_mark_read:
-        view_sec = max(max_ts_sec + 60, now_sec)
-        clear_unread = True
-    elif preserved_disk_meta and preserved_disk_meta.get("last_user_view_time_sec"):
-        view_sec = int(preserved_disk_meta["last_user_view_time_sec"])
-
-    resolved_sec: Optional[int] = None
-    if inbox_auto_resolve:
-        resolved_sec = max(max_ts_sec + 60, now_sec)
-    elif preserved_disk_meta and preserved_disk_meta.get("inbox_resolved_at_sec"):
-        resolved_sec = int(preserved_disk_meta["inbox_resolved_at_sec"])
-
-    want_archived: Optional[bool] = None
-    if preserved_disk_meta and "archived" in preserved_disk_meta:
-        want_archived = bool(preserved_disk_meta["archived"])
-    elif is_new_import and archive_on_import:
-        want_archived = True
-
-    if any(
-        x is not None
-        for x in (effective_title, view_sec, resolved_sec, want_archived)
-    ) or clear_unread or bool(import_tags):
-        patch_pbtxt_file(
-            dst_ann,
-            title=effective_title,
-            last_user_view_sec=view_sec,
-            clear_marked_as_unread=clear_unread,
-            inbox_resolved_sec=resolved_sec,
-            archived=want_archived,
-            add_tags=import_tags or None,
-        )
+            if is_new_clone:
+                _remove_app_clone(app_dir, app_uuid, ls_available=False)
 
     return app_uuid, traj_id, effective_title, app_mtime_ns, max_ts_sec
 
@@ -2228,6 +2266,14 @@ def _remove_app_clone(app_dir: Path, app_uuid: str, *, ls_available: bool) -> Tu
     if brain_dir.exists():
         shutil.rmtree(brain_dir, ignore_errors=True)
     return (not app_db.exists()), hot_deleted
+
+
+def _is_app_copy_unchanged(app_dir: Path, app_uuid: str, rec: Dict[str, Any]) -> bool:
+    """Check again right before an old copy is deleted: staging takes time, the user may type."""
+    app_db = app_dir / "conversations" / f"{app_uuid}.db"
+    return not is_conversation_locked(app_dir / "presence", app_uuid) and not _app_clone_diverged(
+        count_steps_readonly(app_db), _record_int(rec, "steps")
+    )
 
 
 def evaluate_prune_candidates(
@@ -2554,6 +2600,7 @@ def _run_batch_action(
         }
 
     for old_uuid, rec in list(import_map.items()):
+        staged_uuid: Optional[str] = None  # new copy that the import map does not know yet
         if wanted_ids is not None and old_uuid not in wanted_ids:
             continue
         app_uuid = _record_app_uuid(rec)
@@ -2702,6 +2749,9 @@ def _run_batch_action(
                         extra_src_brain=old_brain_dir if use_hot_replace else None,
                     )
 
+                    if new_app_uuid != app_uuid:
+                        staged_uuid = new_app_uuid
+
                     # Sync archive state if apply_existing explicitly requested it
                     if action_norm == "apply_existing" and params.get("sync_archive"):
                         want_arch = bool(cfg["archive_on_import"])
@@ -2722,25 +2772,17 @@ def _run_batch_action(
                         if ok:
                             stats["hot_reloaded"] += 1
                             hot_replace_ok = use_hot_replace
-                    if hot_replace_ok and new_app_uuid != app_uuid:
-                        delete_app_conversation(app_uuid)
-                        if old_brain_dir.exists():
-                            shutil.rmtree(old_brain_dir, ignore_errors=True)
-                        stats["hot_replaced"] += 1
-                    elif use_hot_replace and not hot_replace_ok and new_app_uuid != app_uuid:
+                    if use_hot_replace and not hot_replace_ok:
                         # Clean up newly staged orphan if LS hot reload failed, keep old intact
-                        for p in (
-                            app_dir / "conversations" / f"{new_app_uuid}.db",
-                            app_dir / "annotations" / f"{new_app_uuid}.pbtxt",
-                        ):
-                            if p.exists():
-                                p.unlink()
-                        new_brain_dir = app_dir / "brain" / new_app_uuid
-                        if new_brain_dir.exists():
-                            shutil.rmtree(new_brain_dir, ignore_errors=True)
+                        _remove_app_clone(app_dir, new_app_uuid, ls_available=False)
                         stats["errors"] += 1
                         continue
+                    if use_hot_replace and not _is_app_copy_unchanged(app_dir, app_uuid, rec):
+                        _remove_app_clone(app_dir, new_app_uuid, ls_available=True)
+                        stats["skipped_diverged"] += 1
+                        continue
 
+                    prev_rec = dict(rec)
                     rec["app_uuid"] = new_app_uuid
                     rec["trajectory_id"] = new_traj_id
                     rec["steps"] = steps_now
@@ -2760,8 +2802,20 @@ def _run_batch_action(
                     if "archived" in preserved_rpc:
                         rec["archived"] = bool(preserved_rpc["archived"])
                     rec["updated_at"] = _now_utc_iso()
-                    save_import_map(map_path, import_map)
+                    try:
+                        save_import_map(map_path, import_map)
+                    except Exception:
+                        rec.clear()
+                        rec.update(prev_rec)
+                        raise
+                    staged_uuid = None
                     stats["updated"] += 1
+                    if use_hot_replace:
+                        # The map points at the new copy: only now may the old one go
+                        delete_app_conversation(app_uuid)
+                        if old_brain_dir.exists():
+                            shutil.rmtree(old_brain_dir, ignore_errors=True)
+                        stats["hot_replaced"] += 1
                 elif action_norm == "apply_existing":
                     # Only annotation-level updates needed (auto_mark_read / inbox_auto_resolve / archive)
                     ann_changed = False
@@ -2824,6 +2878,8 @@ def _run_batch_action(
         except Exception as e:
             stats["errors"] += 1
             print(f"[WARN] Batch action '{action}' failed for {old_uuid[:8]}..: {e}", flush=True)
+            if staged_uuid:
+                _remove_app_clone(app_dir, staged_uuid, ls_available=ls_available)
 
     msg = (
         f"Action '{action}' done: updated={stats['updated']}, "
@@ -3281,33 +3337,20 @@ def run_sync_pass(
                     if pending_hot_reload is not None and reason != "no_inherited_ls_env":
                         pending_hot_reload[app_uuid] = rpc_ann
 
-            # Only remove stale old App UUID after the replacement successfully hot-loaded
-            if hot_replace_ok and old_app_uuid and old_app_uuid != app_uuid:
-                del_ok, del_reason = delete_app_conversation(old_app_uuid)
-                if not del_ok:
-                    hr_note += f" (cleanup_old={del_reason})"
-                old_brain = app_dir / "brain" / old_app_uuid
-                if old_brain.exists():
-                    shutil.rmtree(old_brain, ignore_errors=True)
-            elif use_hot_replace and not hot_replace_ok and old_app_uuid and old_app_uuid != app_uuid:
-                # Roll back newly staged clone so the existing App UUID remains intact without duplicates
-                for staged in (
-                    app_dir / "conversations" / f"{app_uuid}.db",
-                    app_dir / "annotations" / f"{app_uuid}.pbtxt",
-                ):
-                    if staged.exists():
-                        staged.unlink()
-                staged_brain = app_dir / "brain" / app_uuid
-                if staged_brain.exists():
-                    shutil.rmtree(staged_brain, ignore_errors=True)
-                if pending_hot_reload is not None:
-                    pending_hot_reload.pop(app_uuid, None)
-                stats["errors"] += 1
-                print(
-                    f"[WARN] Hot-replace aborted for {old_uuid[:8]}.. ({hr_note.strip()}); keeping existing copy.",
-                    flush=True,
-                )
-                continue
+            if use_hot_replace and existing and old_app_uuid:
+                changed_in_app = hot_replace_ok and not _is_app_copy_unchanged(app_dir, old_app_uuid, existing)
+                if not hot_replace_ok or changed_in_app:
+                    # Roll back the staged clone so the existing App UUID stays, without duplicates
+                    _remove_app_clone(app_dir, app_uuid, ls_available=hot_replace_ok)
+                    if pending_hot_reload is not None:
+                        pending_hot_reload.pop(app_uuid, None)
+                    stats["skipped_diverged" if changed_in_app else "errors"] += 1
+                    why = "continued in the App meanwhile" if changed_in_app else hr_note.strip()
+                    print(
+                        f"[WARN] Hot-replace aborted for {old_uuid[:8]}.. ({why}); keeping existing copy.",
+                        flush=True,
+                    )
+                    continue
 
             if src_last_mod_sec <= 0:
                 src_last_mod_sec = resolve_source_last_modified_sec(db_path, src_mtime_ns)
@@ -3333,8 +3376,31 @@ def run_sync_pass(
                 "imported_at": (existing or {}).get("imported_at", now_iso),
                 "updated_at": now_iso,
             }
-            save_import_map(map_path, import_map)
+            try:
+                save_import_map(map_path, import_map)
+            except Exception as e:
+                # Not recorded means not imported: a copy nobody tracks would come back every pass
+                if app_uuid != old_app_uuid:
+                    _remove_app_clone(app_dir, app_uuid, ls_available=eff_hot_reload and has_inherited_ls_env())
+                    if pending_hot_reload is not None:
+                        pending_hot_reload.pop(app_uuid, None)
+                if existing is not None:
+                    import_map[old_uuid] = existing
+                else:
+                    import_map.pop(old_uuid, None)
+                stats["errors"] += 1
+                print(f"[WARN] Failed recording {old_uuid[:8]}..: {e}", flush=True)
+                continue
             map_dirty = False
+
+            # The map points at the new copy: only now may the old one go
+            if hot_replace_ok and old_app_uuid and old_app_uuid != app_uuid:
+                del_ok, del_reason = delete_app_conversation(old_app_uuid)
+                if not del_ok:
+                    hr_note += f" (cleanup_old={del_reason})"
+                old_brain = app_dir / "brain" / old_app_uuid
+                if old_brain.exists():
+                    shutil.rmtree(old_brain, ignore_errors=True)
 
             verb = "HOT-REPLACED" if hot_replace_ok else ("UPDATED" if is_update else "CLONED")
             stats["updated" if is_update else "created"] += 1
