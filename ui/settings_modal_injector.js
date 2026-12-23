@@ -43,6 +43,9 @@
       statusRunning: '同步服務運行中',
       statusPaused: '已暫停自動同步',
       statusStopped: '同步服務未執行',
+      syncErrorPrefix: '同步失敗：',
+      limitReached: '已達導入上限：還有 {n} 筆新對話等待導入。',
+      limitEvicted: '已移除 {n} 筆較舊的導入對話以符合上限。',
       masterTitle: '啟用自動背景同步',
       masterDesc: '關閉後 Sidecar 維持待命，不再自動導入新 CLI 對話；已同步對話不受影響。',
       secPresets: '一鍵推薦預設（Quick Presets）',
@@ -189,6 +192,9 @@
       statusRunning: 'Sidecar Running',
       statusPaused: 'Auto-Sync Paused',
       statusStopped: 'Sidecar Stopped',
+      syncErrorPrefix: 'Sync failed: ',
+      limitReached: 'Import limit reached: {n} new conversation(s) waiting.',
+      limitEvicted: '{n} older imported conversation(s) removed to stay within the limit.',
       masterTitle: 'Enable Automatic Background Sync',
       masterDesc: 'When off, the sidecar stays idle without importing new CLI chats; existing chats stay untouched.',
       secPresets: 'Quick Presets',
@@ -621,6 +627,12 @@
   background: rgba(220, 38, 38, 0.12);
   color: var(--error, #dc2626);
   border: 1px solid rgba(220, 38, 38, 0.25);
+  overflow-wrap: anywhere;
+}
+#${PANE_ID} .cs-alert.warn {
+  background: rgba(217, 119, 6, 0.12);
+  color: var(--warning, #d97706);
+  border-color: rgba(217, 119, 6, 0.25);
 }
 #${PANE_ID} .cs-stats {
   display: grid;
@@ -1355,6 +1367,20 @@
     if (ver) ver.textContent = `v${BRIDGE_VERSION}`;
   }
 
+  // Sync problems the daemon reports in its status file. All fields are optional: an older
+  // daemon, or a value of the wrong type, yields no notice.
+  function describeSyncProblems(raw) {
+    const stats = (raw && raw.last_sync_stats) || {};
+    const count = (v) => (Number.isInteger(v) && v > 0 ? v : 0);
+    const skipped = count(stats.skipped_cap);
+    const evicted = count(stats.evicted);
+    const limit = [];
+    if (skipped) limit.push(t('limitReached').replace('{n}', String(skipped)));
+    if (evicted) limit.push(t('limitEvicted').replace('{n}', String(evicted)));
+    const err = raw && typeof raw.sync_error === 'string' ? raw.sync_error.trim() : '';
+    return { error: err ? t('syncErrorPrefix') + err : '', limit: limit.join(' ') };
+  }
+
   function renderPane() {
     const pane = document.getElementById(PANE_ID);
     if (!pane || !state.tabOpen) return;
@@ -1426,6 +1452,9 @@
     if (state.configError) {
       wrap.appendChild(el('div', 'cs-alert', state.configError));
     }
+    const problems = describeSyncProblems(st.raw);
+    if (problems.error) wrap.appendChild(el('div', 'cs-alert', problems.error));
+    if (problems.limit) wrap.appendChild(el('div', 'cs-alert warn', problems.limit));
 
     // Stats strip
     const sum = state.summary || {};

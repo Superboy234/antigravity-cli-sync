@@ -209,12 +209,19 @@ body {
   padding: 9px 12px;
   border-radius: var(--radius-sm);
   font-size: 12.5px;
+  overflow-wrap: anywhere;
 }
 
 .alert-danger {
   background: var(--ui-danger-soft);
   color: var(--ui-danger);
   border: 1px solid color-mix(in srgb, var(--ui-danger) 30%, transparent);
+}
+
+.alert-warning {
+  background: var(--ui-warning-soft);
+  color: var(--ui-warning);
+  border: 1px solid color-mix(in srgb, var(--ui-warning) 30%, transparent);
 }
 
 /* Stats strip */

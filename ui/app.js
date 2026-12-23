@@ -148,6 +148,9 @@
       statusRunning: '同步服務運行中',
       statusPaused: '已暫停自動同步',
       statusStopped: '同步服務未執行',
+      syncErrorPrefix: '同步失敗：',
+      limitReached: '已達導入上限：還有 {n} 筆新對話等待導入。',
+      limitEvicted: '已移除 {n} 筆較舊的導入對話以符合上限。',
       modeSidecar: 'Antigravity 面板',
       modeStandalone: '本機瀏覽器',
       savedOk: '已儲存設定，Sidecar 將於下一輪自動熱套用。',
@@ -319,6 +322,9 @@
       statusRunning: 'Sidecar Running',
       statusPaused: 'Auto-Sync Paused',
       statusStopped: 'Sidecar Stopped',
+      syncErrorPrefix: 'Sync failed: ',
+      limitReached: 'Import limit reached: {n} new conversation(s) waiting.',
+      limitEvicted: '{n} older imported conversation(s) removed to stay within the limit.',
       modeSidecar: 'Antigravity Pane',
       modeStandalone: 'Local Browser',
       savedOk: 'Saved. Running sidecar will hot-reload on its next cycle.',
@@ -725,8 +731,32 @@
     updateSaveBar();
   }
 
+  // Sync problems the daemon reports in its status file. All fields are optional: an older
+  // daemon, or a value of the wrong type, yields no notice.
+  function describeSyncProblems(raw) {
+    const stats = (raw && raw.last_sync_stats) || {};
+    const count = (v) => (Number.isInteger(v) && v > 0 ? v : 0);
+    const skipped = count(stats.skipped_cap);
+    const evicted = count(stats.evicted);
+    const limit = [];
+    if (skipped) limit.push(t('limitReached').replace('{n}', String(skipped)));
+    if (evicted) limit.push(t('limitEvicted').replace('{n}', String(evicted)));
+    const err = raw && typeof raw.sync_error === 'string' ? raw.sync_error.trim() : '';
+    return { error: err ? t('syncErrorPrefix') + err : '', limit: limit.join(' ') };
+  }
+
+  // Alert regions are announced on every change, so a poll must not rewrite equal text.
+  function setNotice(id, text) {
+    const box = $(id);
+    if (box.textContent !== text) box.textContent = text;
+    box.classList.toggle('hidden', !text);
+  }
+
   function renderStatusHeader() {
     const st = appState.status;
+    const problems = describeSyncProblems(st && st.raw);
+    setNotice('sync-error-alert', problems.error);
+    setNotice('limit-notice', problems.limit);
     const badge = $('sidecar-badge');
     const badgeText = $('sidecar-badge-text');
     const lsBadge = $('ls-badge');

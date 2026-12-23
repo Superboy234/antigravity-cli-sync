@@ -2390,5 +2390,89 @@ class ModalInjectorSidebarRowTests(NodeScenarioTestCase):
     }
 
 
+class SyncNoticeTests(NodeScenarioTestCase):
+    """Import-limit and sync-error notices in the settings page and the injected tab."""
+
+    HELPERS = r"""
+        const hostile = '<img src=x onerror=alert(1)>';
+        const absent = [
+          {},
+          { last_sync_stats: null, sync_error: null },
+          { last_sync_stats: { created: 1 } },
+          { last_sync_stats: { skipped_cap: 0, evicted: 0 }, sync_error: '' },
+          { last_sync_stats: { skipped_cap: '4', evicted: -1 }, sync_error: { a: 1 } },
+          { last_sync_stats: { skipped_cap: NaN, evicted: 1.5 }, sync_error: '   ' },
+          { last_sync_stats: 'x', sync_error: 7 },
+        ];
+        const status = (raw) => ({ running: true, raw });
+    """
+
+    SCENARIOS = {
+        "settings_page_shows_and_clears_the_notices": r"""
+            const app = await h.loadApp();
+            const load = async (raw) => {
+              const done = app.api.loadState({ preserveDraft: true });
+              await h.flush();
+              app.pending('GET', '/api/state')[0].respond(app.state({ status: raw === null ? null : status(raw) }));
+              await done;
+            };
+            const view = (id) => (app.el(id).classList.contains('hidden') ? null : app.el(id).textContent);
+            await load({ last_sync_stats: { skipped_cap: 4, evicted: 0 }, sync_error: hostile });
+            assert.strictEqual(view('limit-notice'), 'Import limit reached: 4 new conversation(s) waiting.');
+            assert.ok(view('sync-error-alert').includes(hostile));
+            assert.strictEqual(app.el('sync-error-alert').children.length, 0, 'plain text, never markup');
+
+            app.el('btn-lang').dispatch('click');
+            assert.strictEqual(view('limit-notice'), '已達導入上限：還有 4 筆新對話等待導入。');
+
+            await load({ last_sync_stats: { skipped_cap: 1, evicted: 2 } });
+            assert.strictEqual(view('limit-notice'), '已達導入上限：還有 1 筆新對話等待導入。 已移除 2 筆較舊的導入對話以符合上限。');
+            assert.strictEqual(view('sync-error-alert'), null);
+            for (const raw of [...absent, null]) {
+              await load({ last_sync_stats: { skipped_cap: 4 }, sync_error: 'x' });
+              await load(raw);
+              assert.deepStrictEqual([view('limit-notice'), view('sync-error-alert')], [null, null], JSON.stringify(raw));
+            }
+        """,
+        "unchanged_error_is_not_announced_again_by_every_poll": r"""
+            const app = await h.loadApp();
+            const box = app.el('sync-error-alert');
+            const poll = async () => {
+              app.firePoll();
+              await h.flush();
+              app.pending('GET', '/api/state')[0].respond(app.state({ status: status({ sync_error: 'disk full' }) }));
+              await h.flush();
+            };
+            await poll();
+            const text = Object.getOwnPropertyDescriptor(box, 'textContent');
+            let writes = 0;
+            Object.defineProperty(box, 'textContent', { get: text.get, set: (v) => { writes += 1; text.set(v); } });
+            await poll();
+            await poll();
+            assert.strictEqual(writes, 0, 'role=alert must not be rewritten with the same text every 5 s');
+        """,
+        "injected_tab_shows_and_clears_the_notices": r"""
+            const inj = h.loadInjector();
+            await inj.openTab({ pane: true });
+            const st = inj.api.state;
+            const show = (raw) => {
+              st.status = raw === null ? null : status(raw);
+              inj.api.renderPane();
+              return inj.pane().querySelectorAll('.cs-alert').map((n) => n.textContent);
+            };
+            const [error, limit] = show({ last_sync_stats: { skipped_cap: 4, evicted: 2 }, sync_error: hostile });
+            assert.ok(error.includes(hostile));
+            assert.strictEqual(inj.pane().querySelectorAll('img').length, 0);
+            assert.strictEqual(
+              limit,
+              'Import limit reached: 4 new conversation(s) waiting. 2 older imported conversation(s) removed to stay within the limit.'
+            );
+            st.lang = 'zh';
+            assert.deepStrictEqual(show({ last_sync_stats: { skipped_cap: 4 } }), ['已達導入上限：還有 4 筆新對話等待導入。']);
+            for (const raw of [...absent, null]) assert.deepStrictEqual(show(raw), [], JSON.stringify(raw));
+        """,
+    }
+
+
 if __name__ == "__main__":
     unittest.main()
