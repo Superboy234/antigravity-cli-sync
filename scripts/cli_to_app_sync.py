@@ -2901,14 +2901,26 @@ def run_sync_pass(
 
     # Fast scandir pass (stat-only) to find candidates without touching SQLite for unchanged rows
     db_entries: List[Tuple[Path, int, int]] = []
+    wal_stats: Dict[str, Tuple[int, int]] = {}  # only `-wal` files with content
     with os.scandir(cli_convs) as it:
         for ent in it:
-            if ent.is_file() and ent.name.endswith(".db"):
+            if ent.name.endswith((".db", ".db-wal")) and ent.is_file():
                 try:
-                    st = ent.stat()
-                    db_entries.append((Path(ent.path), st.st_mtime_ns, st.st_size))
+                    # Not ent.stat(): NTFS updates the directory entry of an open file lazily
+                    st = os.stat(ent.path)
                 except OSError:
                     continue
+                if ent.name.endswith(".db"):
+                    db_entries.append((Path(ent.path), st.st_mtime_ns, st.st_size))
+                elif st.st_size > 0:
+                    wal_stats[ent.name[: -len("-wal")]] = (st.st_mtime_ns, st.st_size)
+    # Steps that still live in the WAL do not change the main file: count both as one source
+    db_entries = [
+        (path, max(mtime, wal_stats[path.name][0]), size + wal_stats[path.name][1])
+        if path.name in wal_stats
+        else (path, mtime, size)
+        for path, mtime, size in db_entries
+    ]
     db_entries.sort(key=lambda x: x[1], reverse=True)
 
     projects: Optional[List[Tuple[str, str, str]]] = None
@@ -2976,7 +2988,8 @@ def run_sync_pass(
             continue
 
         # Check CLI active lock / WAL before touching SQLite
-        has_wal = Path(str(db_path) + "-wal").exists()
+        # (an empty `-wal` is what a read-only visitor leaves behind, not an active session)
+        has_wal = db_path.name in wal_stats
         if not eff_include_active and (has_wal or is_conversation_locked(cli_dir / "presence", old_uuid)):
             stats["skipped_active"] += 1
             continue
