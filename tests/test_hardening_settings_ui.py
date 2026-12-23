@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import functools
 import http.client
+import io
 import json
 import os
 import re
@@ -1240,6 +1241,183 @@ class FallbackWhileDaemonRunsTests(_IsolatedStoreCase):
         self.assertEqual(code, 503)
         self.assertIn("still running", resp["error"])
         self.assertEqual(self.fallbacks, [])
+
+
+class PortOwnershipTests(_IsolatedServerCase):
+    """The UI either owns its port alone or refuses to start."""
+
+    def _create(self, port: int) -> "settings_ui.SettingsUIServer":
+        return settings_ui.create_server(
+            gemini_dir=self.gemini_dir, ui_dir=UI_DIR, port=port, allow_cli_fallback=False
+        )
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="agy_ui_port_")
+        self.addCleanup(tmp.cleanup)
+        self.gemini_dir = Path(tmp.name) / ".gemini"
+        (self.gemini_dir / "antigravity").mkdir(parents=True)
+
+    def test_refuses_a_port_that_is_already_served(self) -> None:
+        squatter = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(squatter.close)
+        squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        squatter.bind(("127.0.0.1", 0))
+        squatter.listen(4)
+        port = int(squatter.getsockname()[1])
+        with self.assertRaises(OSError):
+            self._create(port).server_close()
+
+        # The command line reports it instead of ending in a traceback.
+        err = io.StringIO()
+        with mock.patch.object(settings_ui, "_configure_utf8_stdio", lambda: None), mock.patch.object(
+            sys, "stderr", err
+        ):
+            code = settings_ui.main(
+                ["--gemini-dir", str(self.gemini_dir), "--port", str(port), "--no-settings-modal"]
+            )
+        self.assertNotEqual(code, 0)
+        self.assertIn(str(port), err.getvalue())
+
+    @unittest.skipUnless(os.name == "nt", "only Windows lets SO_REUSEADDR take over a listening port")
+    def test_nobody_can_bind_on_top_of_a_running_server(self) -> None:
+        server = self._start_server()
+        intruder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(intruder.close)
+        intruder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        with self.assertRaises(OSError):
+            intruder.bind(("127.0.0.1", server.bound_port))
+
+    def test_port_can_be_taken_again_right_after_a_restart(self) -> None:
+        # The managed sidecar is restarted on the same port while old connections are in TIME_WAIT.
+        port = 0
+        for _ in range(3):
+            server = self._create(port)
+            port = server.bound_port
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            thread.start()
+            for path in ("/api/health", "/api/unknown"):  # client-side and server-side close
+                _http_request(port, "GET", path)
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=10)
+
+
+class RequestValidationTests(_IsolatedServerCase):
+    def setUp(self) -> None:
+        self.server = self._start_server()
+        self.port = self.server.bound_port
+
+    def _put(self, body: bytes) -> Tuple[int, str]:
+        status, _, data = _http_request(
+            self.port, "PUT", "/api/config", body=body, headers={"X-Sidecar-Token": self.server.auth_token}
+        )
+        return status, data.decode("utf-8")
+
+    @staticmethod
+    def _strict_loads(data: bytes) -> Any:
+        """Parse like JSON.parse(): NaN and Infinity are syntax errors."""
+
+        def _reject(name: str) -> Any:
+            raise AssertionError(f"response contains the non-JSON constant {name}")
+
+        return json.loads(data.decode("utf-8"), parse_constant=_reject)
+
+    def test_non_finite_and_huge_numbers_are_refused(self) -> None:
+        for raw in ("NaN", "Infinity", "-Infinity", "1e999", "-1e999", "1" + "0" * 400):
+            with self.subTest(interval=raw[:12]):
+                status, _ = self._put(b'{"interval": %s}' % raw.encode("ascii"))
+                self.assertEqual(status, 400)
+        self.assertFalse(self.server.store.config_path.exists())
+        # The modal bridge hands parsed objects to the store directly.
+        for value in (float("nan"), float("inf"), 10**400):
+            saved, errors = self.server.store.save_config({"interval": value})
+            self.assertIsNone(saved)
+            self.assertIn("interval", errors[0])
+
+    def test_state_stays_strict_json_when_the_file_already_contains_nan(self) -> None:
+        # Written by an older version, or by hand.
+        for raw in ("NaN", "1e999"):
+            self.server.store.config_path.write_text('{"interval": %s}' % raw, encoding="utf-8")
+            self.server.store.status_path.write_text('{"pid": 1, "x": %s}' % raw, encoding="utf-8")
+            for path in ("/api/state", "/api/config"):
+                with self.subTest(path=path, raw=raw):
+                    status, _, data = _http_request(self.port, "GET", path)
+                    self.assertEqual(status, 200)
+                    self._strict_loads(data)
+
+    def test_non_ascii_token_is_a_plain_401(self) -> None:
+        crashes: List[Any] = []
+        self.server.handle_error = lambda *_a: crashes.append(sys.exc_info()[1])  # type: ignore[method-assign]
+        head = f"POST {{path}} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n{{extra}}Content-Length: 0\r\n\r\n"
+        for path, extra in (
+            ("/api/config/reset", "X-Sidecar-Token: caf\xe9\r\n"),
+            ("/api/config/reset?token=%C3%A9", ""),
+            ("/api/config/reset?token=%FF", ""),
+        ):
+            with self.subTest(path=path):
+                raw = head.format(path=path, extra=extra).encode("latin-1")
+                status, _, _ = _raw_http_exchange(self.port, [raw])
+                self.assertEqual(status, 401)
+        self.assertEqual(crashes, [])
+
+    def test_standalone_page_cannot_be_framed(self) -> None:
+        _, headers, _ = _http_request(self.port, "GET", "/")
+        self.assertIn("frame-ancestors 'none'", headers["content-security-policy"])
+        self.assertEqual(headers["x-frame-options"], "DENY")
+        # The managed sidecar page is meant to be framed by the App.
+        self.server.mode = "sidecar"
+        _, headers, _ = _http_request(self.port, "GET", "/")
+        self.assertNotIn("frame-ancestors", headers["content-security-policy"])
+        self.assertNotIn("x-frame-options", headers)
+
+
+class TitleRegexPolicyTests(unittest.TestCase):
+    """Title filters run on untrusted text while `re` holds the GIL: catastrophic patterns hang everything."""
+
+    @staticmethod
+    def _errors(pattern: str) -> List[str]:
+        return settings_ui.validate_and_normalize_config({"filters": {"exclude_title_regex": [pattern]}})[1]
+
+    def test_nested_unbounded_quantifiers_are_refused(self) -> None:
+        for pattern in (
+            "(a+)+$",
+            "(a*)*b",
+            "(?:a+)*",
+            "(a+?)+?$",
+            "([a-z]+ ?)+$",
+            "(a{2,})+$",
+            "(?:x(?:y|z+))*$",
+            "(?=(a+)+$)a",
+            "(?i:(\\w+\\s?)*)!",
+            "(a+){30}$",
+            "(a{1,200})+$",
+        ):
+            with self.subTest(pattern=pattern):
+                errors = self._errors(pattern)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn("nested", errors[0])
+
+    def test_ordinary_patterns_are_still_accepted(self) -> None:
+        for pattern in (
+            "^test",
+            "^\\[bot\\].*",
+            "a+b+c*",
+            "(foo|bar)+",
+            "(?:ab)+c*",
+            "(\\d+\\.){3}\\d+",
+            "([0-9a-f]{32})+",
+            "(a+)?b",
+            "(?i)draft \\d{1,4}$",
+        ):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(self._errors(pattern), [])
+
+    def test_patterns_the_engine_cannot_represent_are_validation_errors(self) -> None:
+        for pattern in ("a{99999999999999999999}", "[unclosed", "(" * 120 + ")" * 119):
+            with self.subTest(pattern=pattern[:24]):
+                errors = self._errors(pattern)
+                self.assertEqual(len(errors), 1)
+                self.assertIn("invalid regex", errors[0])
 
 
 if __name__ == "__main__":

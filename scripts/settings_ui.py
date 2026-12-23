@@ -25,6 +25,7 @@ import argparse
 import datetime
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -55,6 +56,7 @@ MAX_PROJECT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_STATIC_ASSET_BYTES = 4 * 1024 * 1024  # 4 MiB
 HTTP_SOCKET_TIMEOUT_SEC = 15.0
 ACTION_QUEUE_DIRNAME = "cli_sync_action_queue"
+MAX_NESTED_REGEX_REPEAT = 16  # larger (or unlimited) repeat counts must not be nested
 
 VALID_PROJECT_ROUTING = ("match", "standalone", "dedicated", "keep")
 VALID_INTERACTION_MODES = (1, 2)
@@ -264,6 +266,40 @@ def _clean_str_list(
     return out
 
 
+def _has_nested_unbounded_repeat(pattern: str) -> bool:
+    """Detect `(a+)+`-style patterns, whose matching time explodes on text that almost matches."""
+    try:
+        from re import _parser as sre_parser  # type: ignore[attr-defined]  # Python 3.11+
+    except ImportError:
+        import sre_parse as sre_parser  # type: ignore[no-redef]
+
+    def _walk(node: Any, inside_repeat: bool) -> bool:
+        if isinstance(node, sre_parser.SubPattern):
+            return any(_walk(item, inside_repeat) for item in node)
+        if not isinstance(node, (tuple, list)):
+            return False
+        if len(node) == 2 and str(node[0]) in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
+            low, high, body = node[1]
+            many = high > MAX_NESTED_REGEX_REPEAT
+            if many and inside_repeat and low != high:
+                return True
+            return _walk(body, inside_repeat or many)
+        return any(_walk(child, inside_repeat) for child in node)
+
+    return _walk(sre_parser.parse(pattern), False)
+
+
+def _check_title_regex(pattern: str) -> Optional[str]:
+    try:
+        re.compile(pattern)
+        nested = _has_nested_unbounded_repeat(pattern)
+    except (re.error, OverflowError, RecursionError) as exc:
+        return f"invalid regex ({exc})"
+    if nested:
+        return "nested unbounded repetition such as (a+)+ is not allowed because it can hang the sync"
+    return None
+
+
 def validate_and_normalize_config(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
     """Validate incoming config payload and merge defaults cleanly.
 
@@ -305,12 +341,10 @@ def validate_and_normalize_config(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
         iv = raw["interval"]
         if isinstance(iv, bool) or not isinstance(iv, (int, float)):
             errors.append("interval must be a number between 0.5 and 3600")
+        elif not 0.5 <= iv <= 3600:  # also refuses NaN, and integers too large for float()
+            errors.append("interval must be between 0.5 and 3600 seconds")
         else:
-            iv_f = float(iv)
-            if iv_f < 0.5 or iv_f > 3600.0:
-                errors.append("interval must be between 0.5 and 3600 seconds")
-            else:
-                base["interval"] = round(iv_f, 2)
+            base["interval"] = round(float(iv), 2)
 
     if "sort_to_bottom_years" in raw:
         yrs = raw["sort_to_bottom_years"]
@@ -415,20 +449,13 @@ def validate_and_normalize_config(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
                     )
 
             if "exclude_title_regex" in filters_raw:
-                def _check_regex(pattern: str) -> Optional[str]:
-                    try:
-                        re.compile(pattern)
-                    except re.error as exc:
-                        return f"invalid regex ({exc})"
-                    return None
-
                 f_out["exclude_title_regex"] = _clean_str_list(
                     filters_raw["exclude_title_regex"],
                     "filters.exclude_title_regex",
                     errors,
                     max_items=50,
                     max_len=256,
-                    item_validator=_check_regex,
+                    item_validator=_check_title_regex,
                 )
 
             if "max_age_days" in filters_raw:
@@ -1665,10 +1692,28 @@ class SettingsStore:
             return False
 
 
+def _reject_json_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not valid JSON")
+
+
+def _without_non_finite(value: Any) -> Any:
+    """Replace NaN/Infinity (left behind in a status or config file) by None."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _without_non_finite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_without_non_finite(v) for v in value]
+    return value
+
+
 class SettingsUIServer(ThreadingHTTPServer):
     """Loopback-only HTTP server with explicit security context."""
 
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR lets a second socket bind a port that is already being served; elsewhere
+    # it only skips the TIME_WAIT delay after a restart.
+    allow_reuse_address = os.name != "nt"
+    allow_reuse_port = False
     daemon_threads = True
 
     def __init__(
@@ -1692,6 +1737,12 @@ class SettingsUIServer(ThreadingHTTPServer):
         self.embed_csrf_meta = embed_csrf_meta
         self.sdk_preload_path = sdk_preload_path
         super().__init__((host, port), SettingsUIRequestHandler)
+
+    def server_bind(self) -> None:
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if exclusive is not None:
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        super().server_bind()
 
     @property
     def bound_port(self) -> int:
@@ -1743,7 +1794,8 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
         provided = self._extract_token(parsed_url)
         if not provided:
             return False
-        return hmac.compare_digest(provided, expected)
+        # As bytes: compare_digest() raises TypeError for non-ASCII str.
+        return hmac.compare_digest(provided.encode("utf-8", "replace"), expected.encode("utf-8", "replace"))
 
     def _check_host_and_origin(
         self, parsed_url: urllib.parse.ParseResult, *, is_mutation: bool
@@ -1790,12 +1842,16 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", cache_control)
         if is_html:
-            self.send_header(
-                "Content-Security-Policy",
+            csp = (
                 "default-src 'self'; script-src 'self'; style-src 'self'; "
                 "img-src 'self' data:; font-src 'self' data:; connect-src 'self'; "
-                "object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'",
+                "object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
             )
+            if self.server.mode != "sidecar":
+                # The standalone page carries the mutation token; only the App embeds the sidecar page.
+                csp += "; frame-ancestors 'none'"
+                self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", csp)
 
     def _send_bytes(
         self,
@@ -1839,7 +1895,12 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
                 pass
 
     def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        try:
+            text = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        except ValueError:
+            # JSON.parse() rejects NaN/Infinity, which would leave the UI unable to load anything.
+            text = json.dumps(_without_non_finite(payload), ensure_ascii=False)
+        data = text.encode("utf-8")
         self._send_bytes(
             status,
             data,
@@ -1882,7 +1943,7 @@ class SettingsUIRequestHandler(BaseHTTPRequestHandler):
             remaining -= len(chunk)
         body = b"".join(chunks)
         try:
-            return json.loads(body.decode("utf-8")), None
+            return json.loads(body.decode("utf-8"), parse_constant=_reject_json_constant), None
         except Exception as exc:
             return None, (HTTPStatus.BAD_REQUEST, f"Invalid JSON body: {exc}")
 
@@ -2254,7 +2315,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    server = create_server(gemini_dir=args.gemini_dir, port=args.port)
+    try:
+        server = create_server(gemini_dir=args.gemini_dir, port=args.port)
+    except OSError as exc:
+        wanted = args.port if args.port is not None else os.environ.get("ANTIGRAVITY_SIDECAR_WEB_PORT", "").strip()
+        print(
+            f"[settings-ui] Cannot listen on {LOOPBACK_HOST}:{wanted or DEFAULT_STANDALONE_PORT}: {exc}. "
+            "Is another Settings UI already running?",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
     url = f"http://{LOOPBACK_HOST}:{server.bound_port}/"
 
     def _shutdown_handler(signum: int, _frame: Any) -> None:
