@@ -7,6 +7,7 @@ import contextlib
 import http.server
 import io
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -95,14 +96,14 @@ class LocalServiceTest(unittest.TestCase):
                     )
         return called
 
-    def test_unreachable_app_costs_one_timeout_per_pass(self) -> None:
+    def test_unreachable_app_costs_two_timeouts_per_pass(self) -> None:
         pending: Dict[str, Any] = {f"c{n}": {} for n in range(5)}
         called = self.run_pass(pending, lambda _cid: (False, None, "err:TimeoutError"))
-        self.assertEqual(called, ["c0"])
+        self.assertEqual(called, ["c0", "c1"])
         self.assertEqual(len(pending), 5, "they are tried again later")
-        self.assertEqual(next(iter(pending)), "c1", "one that never answers must not block the others")
+        self.assertEqual(next(iter(pending)), "c2", "one that never answers must not block the others")
 
-    def test_silent_app_costs_one_timeout_however_many_are_imported(self) -> None:
+    def test_silent_app_costs_two_timeouts_however_many_are_imported(self) -> None:
         calls: List[str] = []
 
         def rpc(method: str, _payload: Dict[str, Any]) -> Any:
@@ -121,7 +122,71 @@ class LocalServiceTest(unittest.TestCase):
                 stats = sync_mod.run_sync_pass(
                     gemini_dir=Path(td), do_apply=True, wanted_ids=None, config=cfg, pending_hot_reload=pending
                 )
-        self.assertEqual((stats["created"], len(calls), len(pending)), (4, 1, 4))
+        self.assertEqual((stats["created"], len(calls), len(pending)), (4, 2, 4))
+
+    def test_silent_app_is_not_asked_again_for_every_evicted_copy(self) -> None:
+        calls: List[str] = []
+
+        def rpc(method: str, _payload: Dict[str, Any]) -> Any:
+            calls.append(method)
+            return False, None, "err:TimeoutError"
+
+        env = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1", "ANTIGRAVITY_CSRF_TOKEN": "test-token"}
+        cfg = dict(sync_mod.default_config(), hot_reload=True)
+        cfg["filters"] = dict(cfg["filters"], max_imported_total=5)
+        with tempfile.TemporaryDirectory(prefix="agy_rpc_") as td:
+            gemini = Path(td)
+
+            def add(first_created: int) -> None:
+                for n in range(5):
+                    _create_synthetic_cli_conv(gemini, created_sec=first_created + 1000 * n)
+
+            def run(config: Dict[str, Any]) -> Dict[str, int]:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    return sync_mod.run_sync_pass(gemini_dir=gemini, do_apply=True, wanted_ids=None, config=config)
+
+            add(1_700_000_000)
+            self.assertEqual(run(dict(cfg, hot_reload=False))["created"], 5)
+            add(1_750_000_000)
+            with mock.patch.dict(os.environ, env), mock.patch.object(sync_mod, "call_conversation_rpc", rpc):
+                stats = run(cfg)
+        self.assertEqual((stats["created"], stats["evicted"]), (5, 5))
+        self.assertLessEqual(len(calls), 5, calls)
+
+    def test_one_conversation_without_an_answer_does_not_block_the_others(self) -> None:
+        """Neither as the newest source nor waiting for its hot reload, whatever the kind of failure."""
+        env = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1", "ANTIGRAVITY_CSRF_TOKEN": "test-token"}
+        cfg = dict(sync_mod.default_config(), hot_reload=True)
+        for where in ("newest source", "pending"):
+            for error in ("err:RemoteDisconnected", "err:TimeoutError"):
+                with self.subTest(where=where, error=error), tempfile.TemporaryDirectory(prefix="agy_rpc_") as td:
+                    gemini = Path(td)
+                    convs = [_create_synthetic_cli_conv(gemini, pbtxt_title=f"conv {n}") for n in range(4)]
+
+                    def run(**kw: Any) -> Dict[str, int]:
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            return sync_mod.run_sync_pass(gemini_dir=gemini, do_apply=True, wanted_ids=None, **kw)
+
+                    run(config=dict(cfg, hot_reload=False))
+                    bad_id = sync_mod.load_import_map(gemini / "antigravity" / sync_mod.IMPORT_MAP_FILENAME)[convs[0][0]]["app_uuid"]
+                    changed = convs if where == "newest source" else convs[1:]
+                    for n, (_cid, src) in enumerate(changed):
+                        con = sqlite3.connect(str(src))
+                        con.execute("INSERT INTO steps VALUES (50, 15, 2, NULL, NULL, 0)")
+                        con.commit()
+                        con.close()
+                        os.utime(src, (2_000_000_000 - n, 2_000_000_000 - n))
+                    pending: Dict[str, Any] = {bad_id: {}} if where == "pending" else {}
+
+                    def rpc(_method: str, payload: Dict[str, Any]) -> Any:
+                        title = (payload.get("annotations") or {}).get("title") or ""
+                        if payload["conversationId"] == bad_id or "conv 0" in title:
+                            return False, None, error
+                        return True, {}, "ok"
+
+                    with mock.patch.dict(os.environ, env), mock.patch.object(sync_mod, "call_conversation_rpc", rpc):
+                        stats = run(config=cfg, pending_hot_reload=pending)
+                    self.assertEqual((stats["updated"], stats["errors"]), (3, int(where == "newest source")))
 
     def test_a_refused_conversation_does_not_block_the_others(self) -> None:
         pending: Dict[str, Any] = {"c0": {}, "gone": {}, "c1": {}}

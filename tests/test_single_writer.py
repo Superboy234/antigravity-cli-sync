@@ -64,6 +64,10 @@ class SingleWriterTest(unittest.TestCase):
                 self.sync()
             result = sync_mod.run_batch_action(action="remove_imported", gemini_dir=self.gemini, cfg=self.cfg)
             self.assertEqual(result["status"], "error")
+            ignored = sync_mod.run_batch_action(
+                action="hide_imported", gemini_dir=self.gemini, cfg=self.cfg, params={"dry_run": True}
+            )
+            self.assertEqual(ignored["status"], "error", "this action has no dry run, so it needs the lock")
             preview = sync_mod.run_batch_action(action="preview_prune", gemini_dir=self.gemini, cfg=self.cfg)
             self.assertEqual(preview["status"], "ok")
         self.assertEqual(len(list((self.app / "conversations").glob("*.db"))), 1)

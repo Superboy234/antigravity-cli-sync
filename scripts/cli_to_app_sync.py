@@ -2699,7 +2699,8 @@ def run_batch_action(
 ) -> Dict[str, Any]:
     """Run a batch action; an unusable import map becomes an error result with nothing changed."""
     app_dir = gemini_dir / "antigravity"
-    read_only = action == "preview_prune" or bool((params or {}).get("dry_run")) or not app_dir.exists()
+    dry_run = action in ("prune_filtered", "remove_imported") and bool((params or {}).get("dry_run"))
+    read_only = action == "preview_prune" or dry_run or not app_dir.exists()
     try:
         with contextlib.nullcontext() if read_only else _only_writer(app_dir):
             return _run_batch_action(
@@ -3454,7 +3455,17 @@ def _run_sync_pass(
         else set()
     )
 
-    app_is_silent = False  # one timeout per pass is enough to know
+    unanswered: Set[str] = set()  # App copies that got no answer since the App last answered
+
+    def app_is_silent() -> bool:
+        """One conversation the App chokes on proves nothing; without a second one the others go on."""
+        return len(unanswered) >= 2
+
+    def note_answer(copy_id: str, reason: str) -> None:
+        if not reason.startswith("err:"):
+            unanswered.clear()
+        elif reason in ("err:TimeoutError", "err:timeout", "err:URLError"):  # not a dropped connection
+            unanswered.add(copy_id)
 
     # Retry any pending hot-reloads from previous ticks (e.g. App LS still warming up)
     if do_apply and eff_hot_reload and pending_hot_reload:
@@ -3467,15 +3478,15 @@ def _run_sync_pass(
                 ok, reason = hot_reload_conversation(aid, None, val)
             else:
                 ok, reason = hot_reload_conversation(aid, val)
+            note_answer(aid, reason)
             if ok:
                 stats["hot_reloaded"] += 1
                 del pending_hot_reload[aid]
             elif reason.startswith("err:"):
-                # No answer at all: do not wait for the timeout of every other one, too. This one
-                # goes to the end, so that it cannot keep the others from being tried next time.
+                # To the end, so that it cannot keep the others from being tried next time
                 pending_hot_reload[aid] = pending_hot_reload.pop(aid)
-                app_is_silent = True
-                break
+                if app_is_silent():
+                    break  # do not wait for the timeout of every other one, too
 
     # Fast scandir pass (stat-only) to find candidates without touching SQLite for unchanged rows
     db_entries: List[Tuple[Path, int, int]] = []
@@ -3552,7 +3563,9 @@ def _run_sync_pass(
             if not cap.is_still_removable(victim):
                 return False
             removed, _hot = _remove_app_clone(
-                app_dir, app_uuid, ls_available=eff_hot_reload and has_inherited_ls_env()
+                app_dir,
+                app_uuid,
+                ls_available=eff_hot_reload and has_inherited_ls_env() and not app_is_silent(),
             )
             if not removed:
                 stats["errors"] += 1
@@ -3752,7 +3765,7 @@ def _run_sync_pass(
 
         if do_apply:
             use_hot_replace = bool(is_update and existing and eff_hot_reload and has_inherited_ls_env())
-            if use_hot_replace and app_is_silent:
+            if use_hot_replace and app_is_silent():
                 stats["errors"] += 1  # it could only be rolled back again
                 continue
             old_app_uuid = existing["app_uuid"] if (is_update and existing) else None
@@ -3817,11 +3830,11 @@ def _run_sync_pass(
             hr_note = ""
             hot_replace_ok = False
             if eff_hot_reload:
-                if app_is_silent:
+                if app_is_silent():
                     ok, reason = False, "postponed"
                 else:
                     ok, reason = hot_reload_conversation(app_uuid, eff_title, rpc_ann)
-                    app_is_silent = reason.startswith("err:")
+                    note_answer(old_app_uuid or app_uuid, reason)
                 if ok:
                     stats["hot_reloaded"] += 1
                     hot_replace_ok = use_hot_replace
