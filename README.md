@@ -1,6 +1,19 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.webp">
+  <img src="docs/media/hero-light.webp" width="100%" alt="The name antigravity-cli-sync in raised red letters runs round the corner of a block with a brass edge. The left wall stands for the Antigravity app, the right wall for the terminal. Below the name, the same sample question about a tide clock and its answer stand on both walls, on the left under a sidebar entry.">
+</picture>
+
+<sub>Sample conversation. The terminal and the app are drawn.</sub>
+
 # antigravity-cli-sync
 
 An **Antigravity Sidecar Plugin** that automatically syncs local `agy` CLI conversations into the **Antigravity Desktop App** sidebar and search index — with **zero external dependencies**, **no binary patching**, **live hot reload**, **sidebar readability controls**, and a built-in **Settings UI**.
+
+<a href="docs/media/promo.mp4"><img src="docs/media/promo-preview.webp" width="100%" alt="Five sample questions on a terminal wall lift off, run round a brass corner, change typeface as they pass it, and land in the plugin's own Synced History list. The originals stay in the terminal."></a>
+
+Click to open the full film with sound. Sample conversations; the terminal and the app are drawn, not screenshots.
+
+<sub>The rows near the end are captured from the plugin's own Synced History tab; the dates, the search controls and the row of the first conversation are left out, and the typeface is changed. 3 seconds is the default interval. The text under the sidebar entry shows what the copy contains; the copy is not open in the app. A copy that is open in the app, or was continued there, is not overwritten.</sub>
 
 ## Features
 
